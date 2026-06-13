@@ -46,6 +46,9 @@ pub fn bind(stmt: &Statement, catalog: &Catalog) -> BindResult<Plan> {
         Statement::CreateIndex(ci) => bind_create_index(ci, catalog),
         Statement::Insert(ins) => bind_insert(ins, catalog),
         Statement::Query(q) => bind_select(q, catalog),
+        Statement::StartTransaction { .. } => Ok(Plan::Begin),
+        Statement::Commit { .. } => Ok(Plan::Commit),
+        Statement::Rollback { .. } => Ok(Plan::Rollback),
         other => Err(SqlError::Unsupported(format!(
             "statement not supported: {other}"
         ))),

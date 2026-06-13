@@ -62,4 +62,10 @@ pub enum Plan {
         /// Optional `WHERE` predicate.
         filter: Option<Expr>,
     },
+    /// `BEGIN` / `START TRANSACTION`.
+    Begin,
+    /// `COMMIT`.
+    Commit,
+    /// `ROLLBACK`.
+    Rollback,
 }

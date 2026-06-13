@@ -6,9 +6,11 @@
 //!
 //! Tables are heap files (see `db_core::heap`) whose every mutation is WAL-logged,
 //! so committed data survives crashes (verified by the recovery tests in
-//! `db-core`). Statements run under **autocommit** transactions. Concurrent MVCC
-//! snapshot isolation and B+tree secondary indexes are planned enhancements; the
-//! durability and atomicity guarantees come from the ARIES layer underneath.
+//! `db-core`). Unique B+tree secondary indexes accelerate `col = <int>` lookups.
+//! Transactions are explicit (`BEGIN`/`COMMIT`/`ROLLBACK`) or autocommit per
+//! statement; atomicity and durability come from the ARIES layer underneath.
+//! (Concurrent MVCC snapshot isolation across multiple connections is future work
+//! — the engine is currently single-connection.)
 
 mod catalog_store;
 mod eval;
@@ -85,12 +87,23 @@ pub enum Outcome {
         columns: Vec<String>,
         rows: Vec<Vec<Value>>,
     },
+    /// `BEGIN` started a transaction.
+    Begin,
+    /// `COMMIT` committed the active transaction.
+    Commit,
+    /// `ROLLBACK` rolled back the active transaction.
+    Rollback,
 }
 
 /// An open relational database backed by a file + write-ahead log.
 pub struct Database {
     store: RecoverableStore,
     catalog: Catalog,
+    /// The active explicit transaction (from `BEGIN`), if any. When `None`,
+    /// each statement runs in its own autocommit transaction.
+    current_txn: Option<u64>,
+    /// Catalog snapshot taken at `BEGIN`, restored on `ROLLBACK`.
+    catalog_at_begin: Option<Catalog>,
 }
 
 impl Database {
@@ -113,7 +126,17 @@ impl Database {
             store.recover()?;
             catalog_store::load(&mut store)?
         };
-        Ok(Database { store, catalog })
+        Ok(Database {
+            store,
+            catalog,
+            current_txn: None,
+            catalog_at_begin: None,
+        })
+    }
+
+    /// Whether an explicit (`BEGIN`) transaction is currently open.
+    pub fn in_transaction(&self) -> bool {
+        self.current_txn.is_some()
     }
 
     /// The current catalog (schema metadata).
@@ -128,25 +151,118 @@ impl Database {
     }
 
     /// Parse and execute one or more `;`-separated statements, returning an
-    /// [`Outcome`] per statement. Each statement is its own autocommit transaction
-    /// and is bound against the catalog as evolved by preceding statements.
+    /// [`Outcome`] per statement.
+    ///
+    /// Outside an explicit `BEGIN`, each statement runs in its own autocommit
+    /// transaction. Within `BEGIN`…`COMMIT`, all statements share one transaction
+    /// and are atomic; `ROLLBACK` (or any statement error) undoes the whole
+    /// transaction via the WAL. Statements are bound against the catalog as
+    /// evolved by preceding statements (with uncommitted DDL reverted on rollback).
     pub fn execute(&mut self, sql: &str) -> Result<Vec<Outcome>, EngineError> {
         let stmts = parse(sql).map_err(|e| EngineError::Parse(e.to_string()))?;
         let mut outcomes = Vec::with_capacity(stmts.len());
         for stmt in &stmts {
-            let plan = bind(stmt, &self.catalog)?;
-            outcomes.push(self.run_plan(plan)?);
+            let plan = bind(stmt, &self.catalog).map_err(|e| {
+                self.abort_current_on_error();
+                EngineError::from(e)
+            })?;
+            let out = match plan {
+                Plan::Begin => self.begin_txn()?,
+                Plan::Commit => self.commit_txn()?,
+                Plan::Rollback => self.rollback_txn()?,
+                other => {
+                    let (txn, autocommit) = self.stmt_txn()?;
+                    match self.run_plan(other, txn) {
+                        Ok(o) => {
+                            if autocommit {
+                                self.store.commit(txn)?;
+                            }
+                            o
+                        }
+                        Err(e) => {
+                            if autocommit {
+                                let _ = self.store.abort(txn);
+                            } else {
+                                self.abort_current_on_error();
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+            };
+            outcomes.push(out);
         }
         Ok(outcomes)
     }
 
-    fn run_plan(&mut self, plan: Plan) -> Result<Outcome, EngineError> {
+    fn begin_txn(&mut self) -> Result<Outcome, EngineError> {
+        if self.current_txn.is_some() {
+            return Err(EngineError::Unsupported(
+                "nested transactions are not supported".into(),
+            ));
+        }
+        self.current_txn = Some(self.store.begin()?);
+        self.catalog_at_begin = Some(self.catalog.clone());
+        Ok(Outcome::Begin)
+    }
+
+    fn commit_txn(&mut self) -> Result<Outcome, EngineError> {
+        match self.current_txn.take() {
+            Some(txn) => {
+                self.store.commit(txn)?;
+                self.catalog_at_begin = None;
+                Ok(Outcome::Commit)
+            }
+            None => Err(EngineError::Unsupported(
+                "COMMIT without an active transaction".into(),
+            )),
+        }
+    }
+
+    fn rollback_txn(&mut self) -> Result<Outcome, EngineError> {
+        match self.current_txn.take() {
+            Some(txn) => {
+                self.store.abort(txn)?;
+                if let Some(cat) = self.catalog_at_begin.take() {
+                    self.catalog = cat;
+                }
+                Ok(Outcome::Rollback)
+            }
+            None => Err(EngineError::Unsupported(
+                "ROLLBACK without an active transaction".into(),
+            )),
+        }
+    }
+
+    /// After an error inside an explicit transaction, abort it and restore the
+    /// catalog (the transaction is dead and must be rolled back).
+    fn abort_current_on_error(&mut self) {
+        if let Some(txn) = self.current_txn.take() {
+            let _ = self.store.abort(txn);
+            if let Some(cat) = self.catalog_at_begin.take() {
+                self.catalog = cat;
+            }
+        }
+    }
+
+    /// The transaction to run the next statement under: the open explicit
+    /// transaction, or a fresh autocommit one (the `bool` is `true` for autocommit).
+    fn stmt_txn(&mut self) -> Result<(u64, bool), EngineError> {
+        match self.current_txn {
+            Some(txn) => Ok((txn, false)),
+            None => Ok((self.store.begin()?, true)),
+        }
+    }
+
+    /// Execute one bound statement under transaction `txn`. Does **not** commit;
+    /// the caller manages the transaction lifecycle. Catalog changes are written
+    /// within `txn` and reflected in memory immediately (reverted on rollback).
+    fn run_plan(&mut self, plan: Plan, txn: u64) -> Result<Outcome, EngineError> {
         match plan {
             Plan::CreateTable { name, columns } => {
                 if self.catalog.get(&name).is_some() {
                     return Err(EngineError::TableExists(name));
                 }
-                let txn = self.store.begin()?;
                 let page = self.store.allocate()?;
                 heap::format_page(&mut self.store, txn, page)?;
                 let mut new_cat = self.catalog.clone();
@@ -158,7 +274,6 @@ impl Database {
                     indexes: Vec::new(),
                 });
                 catalog_store::save(&mut self.store, txn, &new_cat)?;
-                self.store.commit(txn)?;
                 self.catalog = new_cat;
                 Ok(Outcome::CreateTable { name })
             }
@@ -167,9 +282,9 @@ impl Database {
                 name,
                 table,
                 column,
-            } => self.run_create_index(name, table, column),
+            } => self.run_create_index(name, table, column, txn),
 
-            Plan::Insert { table, rows } => self.run_insert(table, rows),
+            Plan::Insert { table, rows } => self.run_insert(table, rows, txn),
 
             Plan::Select {
                 table,
@@ -177,6 +292,10 @@ impl Database {
                 output_names,
                 filter,
             } => self.run_select(table, projection, output_names, filter),
+
+            Plan::Begin | Plan::Commit | Plan::Rollback => {
+                unreachable!("transaction-control plans are handled in execute()")
+            }
         }
     }
 
@@ -185,6 +304,7 @@ impl Database {
         name: String,
         table: String,
         column: usize,
+        txn: u64,
     ) -> Result<Outcome, EngineError> {
         let (types, first) = {
             let schema = self
@@ -193,7 +313,6 @@ impl Database {
                 .ok_or_else(|| EngineError::UnknownTable(table.clone()))?;
             (schema.column_types(), schema.first_page)
         };
-        let txn = self.store.begin()?;
         let root = btree::create(&mut self.store, txn)?;
 
         // Populate the index from existing rows (NULLs are not indexed).
@@ -201,10 +320,8 @@ impl Database {
         for (rid, bytes) in records {
             let row = decode_row(&bytes, &types)?;
             if let Value::Int(k) = row[column] {
-                if let Err(e) = btree::insert(&mut self.store, txn, root, k, pack_rid(rid)) {
-                    self.store.abort(txn)?;
-                    return Err(map_index_err(e));
-                }
+                btree::insert(&mut self.store, txn, root, k, pack_rid(rid))
+                    .map_err(map_index_err)?;
             }
         }
 
@@ -215,12 +332,16 @@ impl Database {
             root_page: root,
         });
         catalog_store::save(&mut self.store, txn, &new_cat)?;
-        self.store.commit(txn)?;
         self.catalog = new_cat;
         Ok(Outcome::CreateTable { name: table })
     }
 
-    fn run_insert(&mut self, table: String, rows: Vec<Vec<Value>>) -> Result<Outcome, EngineError> {
+    fn run_insert(
+        &mut self,
+        table: String,
+        rows: Vec<Vec<Value>>,
+        txn: u64,
+    ) -> Result<Outcome, EngineError> {
         let (orig_last, indexes) = {
             let schema = self
                 .catalog
@@ -229,7 +350,6 @@ impl Database {
             (schema.last_page, schema.indexes.clone())
         };
         let mut last = orig_last;
-        let txn = self.store.begin()?;
         let count = rows.len();
         for row in &rows {
             let bytes = encode_row(row);
@@ -240,12 +360,8 @@ impl Database {
             // Maintain each index (skip NULL keys).
             for ix in &indexes {
                 if let Value::Int(k) = row[ix.column] {
-                    if let Err(e) =
-                        btree::insert(&mut self.store, txn, ix.root_page, k, pack_rid(rid))
-                    {
-                        self.store.abort(txn)?;
-                        return Err(map_index_err(e));
-                    }
+                    btree::insert(&mut self.store, txn, ix.root_page, k, pack_rid(rid))
+                        .map_err(map_index_err)?;
                 }
             }
         }
@@ -253,10 +369,7 @@ impl Database {
             let mut new_cat = self.catalog.clone();
             new_cat.get_mut(&table).unwrap().last_page = last;
             catalog_store::save(&mut self.store, txn, &new_cat)?;
-            self.store.commit(txn)?;
             self.catalog = new_cat;
-        } else {
-            self.store.commit(txn)?;
         }
         Ok(Outcome::Insert { count })
     }
@@ -503,6 +616,94 @@ mod tests {
         );
         assert_eq!(
             rows_of(&db.execute("SELECT id FROM u").unwrap()[0]).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn rollback_undoes_inserts_commit_keeps_them() {
+        let t = TempDb::new();
+        let mut db = t.open();
+        db.execute("CREATE TABLE t (id INT)").unwrap();
+
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(2),(3)").unwrap();
+        assert_eq!(
+            rows_of(&db.execute("SELECT id FROM t").unwrap()[0]).len(),
+            3
+        ); // sees own writes
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            rows_of(&db.execute("SELECT id FROM t").unwrap()[0]).len(),
+            0
+        );
+
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t VALUES (7)").unwrap();
+        db.execute("COMMIT").unwrap();
+        assert_eq!(
+            rows_of(&db.execute("SELECT id FROM t").unwrap()[0]),
+            &vec![vec![Value::Int(7)]]
+        );
+    }
+
+    #[test]
+    fn rollback_reverts_ddl() {
+        let t = TempDb::new();
+        let mut db = t.open();
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TABLE ghost (id INT)").unwrap();
+        assert!(db.catalog().get("ghost").is_some());
+        db.execute("ROLLBACK").unwrap();
+        assert!(db.catalog().get("ghost").is_none());
+        // The name is free again after rollback.
+        db.execute("CREATE TABLE ghost (id INT)").unwrap();
+        assert!(db.catalog().get("ghost").is_some());
+    }
+
+    #[test]
+    fn error_in_transaction_aborts_whole_transaction() {
+        let t = TempDb::new();
+        let mut db = t.open();
+        db.execute("CREATE TABLE u (id INT)").unwrap();
+        db.execute("CREATE INDEX ON u (id)").unwrap();
+        db.execute("INSERT INTO u VALUES (1)").unwrap();
+
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO u VALUES (2)").unwrap();
+        // Duplicate indexed key fails and aborts the transaction (incl. the 2).
+        assert!(matches!(
+            db.execute("INSERT INTO u VALUES (1)"),
+            Err(EngineError::DuplicateIndexKey)
+        ));
+        assert!(!db.in_transaction());
+        let out = db.execute("SELECT id FROM u").unwrap();
+        assert_eq!(rows_of(&out[0]).len(), 1); // only the original committed row remains
+    }
+
+    #[test]
+    fn commit_without_transaction_errors() {
+        let t = TempDb::new();
+        let mut db = t.open();
+        assert!(matches!(
+            db.execute("COMMIT"),
+            Err(EngineError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn committed_transaction_survives_reopen() {
+        let t = TempDb::new();
+        {
+            let mut db = t.open();
+            db.execute("CREATE TABLE t (id INT, v TEXT)").unwrap();
+            db.execute("BEGIN").unwrap();
+            db.execute("INSERT INTO t VALUES (1,'a'),(2,'b')").unwrap();
+            db.execute("COMMIT").unwrap();
+        }
+        let mut db = t.open();
+        assert_eq!(
+            rows_of(&db.execute("SELECT id FROM t").unwrap()[0]).len(),
             2
         );
     }
