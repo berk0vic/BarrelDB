@@ -155,19 +155,19 @@ impl Meta {
 // --- Positioned I/O shims (cross-platform) ---------------------------------
 
 #[cfg(unix)]
-fn pwrite_all(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+pub(crate) fn pwrite_all(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(buf, offset)
 }
 
 #[cfg(unix)]
-fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+pub(crate) fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)
 }
 
 #[cfg(windows)]
-fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+pub(crate) fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = file.seek_write(buf, offset)?;
@@ -178,7 +178,7 @@ fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn pread_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+pub(crate) fn pread_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = file.seek_read(buf, offset)?;

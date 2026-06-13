@@ -10,3 +10,5 @@ thiserror.workspace = true
 parking_lot.workspace = true
 crc32fast.workspace = true
 bytes.workspace = true
+serde.workspace = true
+postcard.workspace = true

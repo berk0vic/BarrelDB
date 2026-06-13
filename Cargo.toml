@@ -18,6 +18,8 @@ thiserror = "2"          # ergonomic error enums
 parking_lot = "0.12"     # fast RwLock/Mutex for page latches & buffer pool
 crc32fast = "1"          # WAL record & page checksums
 bytes = "1"              # zero-copy byte buffers
+serde = { version = "1", features = ["derive"] }      # WAL log-record (de)serialization
+postcard = { version = "1", features = ["use-std"] }  # compact binary encoding for log records
 sqlparser = "0.52"       # SQL frontend (the one big reuse on the DB side)
 anyhow = "1"             # error plumbing in binaries
 tracing = "0.1"          # structured logging
