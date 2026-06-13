@@ -14,6 +14,9 @@ pub enum DbError {
     #[error("corrupt data: {0}")]
     Corruption(String),
 
+    #[error("buffer pool exhausted: all frames are pinned")]
+    BufferPoolExhausted,
+
     #[error("sql error: {0}")]
     Sql(String),
 
