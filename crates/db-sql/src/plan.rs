@@ -1,0 +1,59 @@
+//! The logical plan — the bound, resolved representation the executor runs.
+//!
+//! Binding (in [`crate::bind`]) turns a parsed SQL statement plus a [`Catalog`]
+//! into one of these. Column references are resolved to **indices**, literals to
+//! [`Value`]s, so the executor needs no further name/type resolution.
+
+use crate::catalog::Column;
+use crate::value::Value;
+
+/// A binary operator usable in a `WHERE` expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    Or,
+}
+
+/// A scalar expression over a row (used for `WHERE` predicates).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// A reference to the i-th column of the scanned row.
+    Column(usize),
+    /// A constant.
+    Literal(Value),
+    /// A binary operation.
+    Binary {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+}
+
+/// A bound statement ready for execution.
+#[derive(Debug, Clone)]
+pub enum Plan {
+    /// `CREATE TABLE name (cols...)`.
+    CreateTable { name: String, columns: Vec<Column> },
+    /// `INSERT INTO table VALUES (...)` — rows are pre-evaluated, type-checked
+    /// constants in table-column order.
+    Insert {
+        table: String,
+        rows: Vec<Vec<Value>>,
+    },
+    /// `SELECT projection FROM table [WHERE filter]`.
+    Select {
+        table: String,
+        /// Indices of the columns to output.
+        projection: Vec<usize>,
+        /// Output column names (for headers), parallel to `projection`.
+        output_names: Vec<String>,
+        /// Optional `WHERE` predicate.
+        filter: Option<Expr>,
+    },
+}

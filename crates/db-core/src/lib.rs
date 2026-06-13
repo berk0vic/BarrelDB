@@ -16,6 +16,7 @@
 pub mod buffer;
 pub mod disk;
 pub mod error;
+pub mod heap;
 pub mod page;
 pub mod recovery;
 pub mod wal;
@@ -23,6 +24,7 @@ pub mod wal;
 pub use buffer::{BufferPool, PageGuard};
 pub use disk::DiskManager;
 pub use error::{DbError, Result};
+pub use heap::RecordId;
 pub use page::{Page, PageId, PAGE_SIZE};
 pub use recovery::RecoverableStore;
 pub use wal::{LogRecord, Lsn, Wal};

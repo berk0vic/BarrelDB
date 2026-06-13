@@ -217,6 +217,18 @@ impl RecoverableStore {
         Ok(p)
     }
 
+    /// Read a page's current (possibly uncommitted) contents from the buffer,
+    /// loading from disk on a miss. Reflects this store's own in-progress writes
+    /// (read-your-writes), which is what access methods need while scanning.
+    pub fn get_page(&mut self, page_id: u64) -> Result<Page> {
+        Ok(self.load(page_id)?.clone())
+    }
+
+    /// Number of pages currently in the database file (including meta page 0).
+    pub fn page_count(&self) -> u64 {
+        self.disk.page_count()
+    }
+
     // --- internals ---------------------------------------------------------
 
     fn load(&mut self, page_id: u64) -> Result<&mut Page> {
@@ -285,6 +297,13 @@ impl RecoverableStore {
         Ok(())
     }
 
+    /// Flush all buffered pages to disk and fsync — a simple (sharp) checkpoint
+    /// for clean shutdown. Recovery does not require it (durability comes from
+    /// the log), but it bounds the work the next recovery must redo.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.flush_all()
+    }
+
     fn flush_all(&mut self) -> Result<()> {
         for (pid, page) in &self.cache {
             self.disk.write_page(PageId(*pid), page)?;
@@ -293,8 +312,10 @@ impl RecoverableStore {
         self.wal.flush()
     }
 
+    /// Test-only: steal a (possibly uncommitted) cached page to disk, simulating
+    /// a dirty-page eviction by the buffer manager.
     #[cfg(test)]
-    fn force_page_to_disk(&mut self, page_id: u64) -> Result<()> {
+    pub fn force_page_to_disk_for_test(&mut self, page_id: u64) -> Result<()> {
         // WAL rule: the page's log must be durable before the page is stolen.
         self.wal.flush()?;
         if let Some(p) = self.cache.get(&page_id) {
@@ -369,8 +390,8 @@ mod tests {
             p = s.allocate().unwrap();
             let tx = s.begin().unwrap();
             s.update(tx, p, 8, &[7, 7, 7, 7]).unwrap();
-            s.force_page_to_disk(p).unwrap(); // steal: dirty + uncommitted hits disk
-                                              // crash without commit
+            s.force_page_to_disk_for_test(p).unwrap(); // steal: dirty + uncommitted hits disk
+                                                       // crash without commit
         }
         let mut s = t.open();
         s.recover().unwrap();
@@ -390,7 +411,7 @@ mod tests {
             s.commit(t1).unwrap();
             let t2 = s.begin().unwrap();
             s.update(t2, p2, 8, &[0xB, 0xB]).unwrap();
-            s.force_page_to_disk(p2).unwrap();
+            s.force_page_to_disk_for_test(p2).unwrap();
             // t2 never commits; crash
         }
         let mut s = t.open();
@@ -412,7 +433,7 @@ mod tests {
             s.commit(t1).unwrap();
             let t2 = s.begin().unwrap();
             s.update(t2, p2, 8, &[6, 6]).unwrap();
-            s.force_page_to_disk(p2).unwrap();
+            s.force_page_to_disk_for_test(p2).unwrap();
         }
         let check = |s: &RecoverableStore| {
             assert_eq!(data(&s.read_disk_page(p1).unwrap(), 8, 2), vec![5, 5]);

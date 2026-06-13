@@ -23,8 +23,9 @@ impl PageId {
 
 /// A raw, fixed-size, heap-allocated page buffer.
 ///
-/// This is deliberately just bytes for now; the slotted-page header and tuple
-/// directory are layered on in Phase 1a.
+/// This is deliberately just bytes; the slotted-page header and tuple directory
+/// are layered on by the heap access method.
+#[derive(Clone)]
 pub struct Page {
     data: Box<[u8; PAGE_SIZE]>,
 }

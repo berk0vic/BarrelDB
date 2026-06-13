@@ -9,6 +9,16 @@
 //! binder, planner, optimizer, and executor. [`parse`] is the swappable seam:
 //! downstream code should depend on our own plan types, never on the raw AST.
 
+pub mod bind;
+pub mod catalog;
+pub mod plan;
+pub mod value;
+
+pub use bind::{bind, bind_sql, SqlError};
+pub use catalog::{Catalog, Column, TableSchema};
+pub use plan::{BinOp, Expr, Plan};
+pub use value::{decode_row, encode_row, CodecError, DataType, Value};
+
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
 

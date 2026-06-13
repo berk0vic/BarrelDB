@@ -9,3 +9,4 @@ description = "SQL frontend: parser (sqlparser), binder, planner, optimizer."
 db-core.workspace = true
 sqlparser.workspace = true
 thiserror.workspace = true
+serde.workspace = true

@@ -8,3 +8,5 @@ description = "Embeddable relational database API over db-core + db-sql."
 [dependencies]
 db-core.workspace = true
 db-sql.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
