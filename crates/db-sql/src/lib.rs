@@ -15,7 +15,7 @@ pub mod plan;
 pub mod value;
 
 pub use bind::{bind, bind_sql, SqlError};
-pub use catalog::{Catalog, Column, TableSchema};
+pub use catalog::{Catalog, Column, IndexSchema, TableSchema};
 pub use plan::{BinOp, Expr, Plan};
 pub use value::{decode_row, encode_row, CodecError, DataType, Value};
 

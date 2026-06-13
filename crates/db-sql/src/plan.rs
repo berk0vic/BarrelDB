@@ -40,6 +40,12 @@ pub enum Expr {
 pub enum Plan {
     /// `CREATE TABLE name (cols...)`.
     CreateTable { name: String, columns: Vec<Column> },
+    /// `CREATE INDEX name ON table(column)` — a unique B+tree index on one column.
+    CreateIndex {
+        name: String,
+        table: String,
+        column: usize,
+    },
     /// `INSERT INTO table VALUES (...)` — rows are pre-evaluated, type-checked
     /// constants in table-column order.
     Insert {

@@ -13,7 +13,17 @@ pub struct Column {
     pub ty: DataType,
 }
 
-/// A table's schema plus the heap pages backing it.
+/// A unique secondary index over one (INT) column, backed by a B+tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexSchema {
+    pub name: String,
+    /// Index of the indexed column within the table's `columns`.
+    pub column: usize,
+    /// Root page of the index's B+tree.
+    pub root_page: u64,
+}
+
+/// A table's schema plus the heap pages and indexes backing it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {
     pub name: String,
@@ -22,6 +32,9 @@ pub struct TableSchema {
     pub first_page: u64,
     /// Current tail page of the heap (where inserts are attempted first).
     pub last_page: u64,
+    /// Secondary indexes on this table.
+    #[serde(default)]
+    pub indexes: Vec<IndexSchema>,
 }
 
 impl TableSchema {
@@ -35,6 +48,11 @@ impl TableSchema {
         self.columns
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The index on `column`, if any.
+    pub fn index_on(&self, column: usize) -> Option<&IndexSchema> {
+        self.indexes.iter().find(|ix| ix.column == column)
     }
 }
 

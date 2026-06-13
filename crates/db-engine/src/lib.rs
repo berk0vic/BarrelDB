@@ -13,10 +13,40 @@
 mod catalog_store;
 mod eval;
 
-use db_core::heap;
 use db_core::recovery::RecoverableStore;
-use db_sql::{bind, decode_row, encode_row, parse, Catalog, Plan, TableSchema, Value};
+use db_core::{btree, heap, DbError, RecordId};
+use db_sql::{
+    bind, decode_row, encode_row, parse, Catalog, Expr, IndexSchema, Plan, TableSchema, Value,
+};
 use std::path::Path;
+
+/// Pack a record location into the `u64` value stored in a B+tree index.
+fn pack_rid(rid: RecordId) -> u64 {
+    (rid.page << 16) | rid.slot as u64
+}
+fn unpack_rid(v: u64) -> RecordId {
+    RecordId {
+        page: v >> 16,
+        slot: (v & 0xFFFF) as u16,
+    }
+}
+
+/// Find a usable index equality `column == <int literal>` at the top level of a
+/// predicate (directly or as a conjunct of `AND`). Returns `(column, key)`.
+fn index_equality(expr: &Expr) -> Option<(usize, i64)> {
+    match expr {
+        Expr::Binary { op, left, right } => match op {
+            db_sql::BinOp::Eq => match (left.as_ref(), right.as_ref()) {
+                (Expr::Column(c), Expr::Literal(Value::Int(k))) => Some((*c, *k)),
+                (Expr::Literal(Value::Int(k)), Expr::Column(c)) => Some((*c, *k)),
+                _ => None,
+            },
+            db_sql::BinOp::And => index_equality(left).or_else(|| index_equality(right)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 /// Errors surfaced by the engine.
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +63,10 @@ pub enum EngineError {
     TableExists(String),
     #[error("unknown table: {0}")]
     UnknownTable(String),
+    #[error("unique constraint violated: duplicate value in indexed column")]
+    DuplicateIndexKey,
+    #[error("unsupported: {0}")]
+    Unsupported(String),
     #[error("catalog is too large to fit on one page")]
     CatalogTooLarge,
     #[error("corrupt catalog: {0}")]
@@ -121,6 +155,7 @@ impl Database {
                     columns,
                     first_page: page,
                     last_page: page,
+                    indexes: Vec::new(),
                 });
                 catalog_store::save(&mut self.store, txn, &new_cat)?;
                 self.store.commit(txn)?;
@@ -128,65 +163,172 @@ impl Database {
                 Ok(Outcome::CreateTable { name })
             }
 
-            Plan::Insert { table, rows } => {
-                let orig_last = self
-                    .catalog
-                    .get(&table)
-                    .ok_or_else(|| EngineError::UnknownTable(table.clone()))?
-                    .last_page;
-                let mut last = orig_last;
-                let txn = self.store.begin()?;
-                let count = rows.len();
-                for row in &rows {
-                    let bytes = encode_row(row);
-                    let (_rid, new_last) = heap::insert(&mut self.store, txn, last, &bytes)?;
-                    if let Some(np) = new_last {
-                        last = np;
-                    }
-                }
-                if last != orig_last {
-                    let mut new_cat = self.catalog.clone();
-                    new_cat.get_mut(&table).unwrap().last_page = last;
-                    catalog_store::save(&mut self.store, txn, &new_cat)?;
-                    self.store.commit(txn)?;
-                    self.catalog = new_cat;
-                } else {
-                    self.store.commit(txn)?;
-                }
-                Ok(Outcome::Insert { count })
-            }
+            Plan::CreateIndex {
+                name,
+                table,
+                column,
+            } => self.run_create_index(name, table, column),
+
+            Plan::Insert { table, rows } => self.run_insert(table, rows),
 
             Plan::Select {
                 table,
                 projection,
                 output_names,
                 filter,
-            } => {
-                let (types, first) = {
-                    let schema = self
-                        .catalog
-                        .get(&table)
-                        .ok_or_else(|| EngineError::UnknownTable(table.clone()))?;
-                    (schema.column_types(), schema.first_page)
-                };
-                let records = heap::scan(&mut self.store, first)?;
-                let mut rows = Vec::new();
-                for (_rid, bytes) in records {
-                    let row = decode_row(&bytes, &types)?;
-                    let keep = match &filter {
-                        Some(e) => eval::eval(e, &row).is_truthy(),
-                        None => true,
-                    };
-                    if keep {
-                        rows.push(projection.iter().map(|&i| row[i].clone()).collect());
-                    }
+            } => self.run_select(table, projection, output_names, filter),
+        }
+    }
+
+    fn run_create_index(
+        &mut self,
+        name: String,
+        table: String,
+        column: usize,
+    ) -> Result<Outcome, EngineError> {
+        let (types, first) = {
+            let schema = self
+                .catalog
+                .get(&table)
+                .ok_or_else(|| EngineError::UnknownTable(table.clone()))?;
+            (schema.column_types(), schema.first_page)
+        };
+        let txn = self.store.begin()?;
+        let root = btree::create(&mut self.store, txn)?;
+
+        // Populate the index from existing rows (NULLs are not indexed).
+        let records = heap::scan(&mut self.store, first)?;
+        for (rid, bytes) in records {
+            let row = decode_row(&bytes, &types)?;
+            if let Value::Int(k) = row[column] {
+                if let Err(e) = btree::insert(&mut self.store, txn, root, k, pack_rid(rid)) {
+                    self.store.abort(txn)?;
+                    return Err(map_index_err(e));
                 }
-                Ok(Outcome::Select {
-                    columns: output_names,
-                    rows,
-                })
             }
         }
+
+        let mut new_cat = self.catalog.clone();
+        new_cat.get_mut(&table).unwrap().indexes.push(IndexSchema {
+            name,
+            column,
+            root_page: root,
+        });
+        catalog_store::save(&mut self.store, txn, &new_cat)?;
+        self.store.commit(txn)?;
+        self.catalog = new_cat;
+        Ok(Outcome::CreateTable { name: table })
+    }
+
+    fn run_insert(&mut self, table: String, rows: Vec<Vec<Value>>) -> Result<Outcome, EngineError> {
+        let (orig_last, indexes) = {
+            let schema = self
+                .catalog
+                .get(&table)
+                .ok_or_else(|| EngineError::UnknownTable(table.clone()))?;
+            (schema.last_page, schema.indexes.clone())
+        };
+        let mut last = orig_last;
+        let txn = self.store.begin()?;
+        let count = rows.len();
+        for row in &rows {
+            let bytes = encode_row(row);
+            let (rid, new_last) = heap::insert(&mut self.store, txn, last, &bytes)?;
+            if let Some(np) = new_last {
+                last = np;
+            }
+            // Maintain each index (skip NULL keys).
+            for ix in &indexes {
+                if let Value::Int(k) = row[ix.column] {
+                    if let Err(e) =
+                        btree::insert(&mut self.store, txn, ix.root_page, k, pack_rid(rid))
+                    {
+                        self.store.abort(txn)?;
+                        return Err(map_index_err(e));
+                    }
+                }
+            }
+        }
+        if last != orig_last {
+            let mut new_cat = self.catalog.clone();
+            new_cat.get_mut(&table).unwrap().last_page = last;
+            catalog_store::save(&mut self.store, txn, &new_cat)?;
+            self.store.commit(txn)?;
+            self.catalog = new_cat;
+        } else {
+            self.store.commit(txn)?;
+        }
+        Ok(Outcome::Insert { count })
+    }
+
+    fn run_select(
+        &mut self,
+        table: String,
+        projection: Vec<usize>,
+        output_names: Vec<String>,
+        filter: Option<Expr>,
+    ) -> Result<Outcome, EngineError> {
+        let (types, first, indexes) = {
+            let schema = self
+                .catalog
+                .get(&table)
+                .ok_or_else(|| EngineError::UnknownTable(table.clone()))?;
+            (
+                schema.column_types(),
+                schema.first_page,
+                schema.indexes.clone(),
+            )
+        };
+        let project =
+            |row: &[Value]| -> Vec<Value> { projection.iter().map(|&i| row[i].clone()).collect() };
+
+        // Index access path: a `col = <int>` predicate on an indexed column lets
+        // us fetch at most one record instead of scanning the whole heap.
+        if let Some(f) = &filter {
+            if let Some((col, key)) = index_equality(f) {
+                if let Some(ix) = indexes.iter().find(|ix| ix.column == col) {
+                    let mut rows = Vec::new();
+                    if let Some(packed) = btree::get(&mut self.store, ix.root_page, key)? {
+                        if let Some(bytes) = heap::get(&mut self.store, unpack_rid(packed))? {
+                            let row = decode_row(&bytes, &types)?;
+                            if eval::eval(f, &row).is_truthy() {
+                                rows.push(project(&row));
+                            }
+                        }
+                    }
+                    return Ok(Outcome::Select {
+                        columns: output_names,
+                        rows,
+                    });
+                }
+            }
+        }
+
+        // Sequential scan fallback.
+        let records = heap::scan(&mut self.store, first)?;
+        let mut rows = Vec::new();
+        for (_rid, bytes) in records {
+            let row = decode_row(&bytes, &types)?;
+            let keep = match &filter {
+                Some(e) => eval::eval(e, &row).is_truthy(),
+                None => true,
+            };
+            if keep {
+                rows.push(project(&row));
+            }
+        }
+        Ok(Outcome::Select {
+            columns: output_names,
+            rows,
+        })
+    }
+}
+
+/// Map a B+tree duplicate-key error to the engine's unique-constraint error.
+fn map_index_err(e: DbError) -> EngineError {
+    match e {
+        DbError::DuplicateKey => EngineError::DuplicateIndexKey,
+        other => EngineError::Core(other),
     }
 }
 
@@ -309,5 +451,74 @@ mod tests {
             db.execute("CREATE TABLE a (id INT)"),
             Err(EngineError::TableExists(_))
         ));
+    }
+
+    #[test]
+    fn index_point_lookup_matches_seqscan() {
+        let t = TempDb::new();
+        let mut db = t.open();
+        db.execute("CREATE TABLE u (id INT, name TEXT)").unwrap();
+        for i in 0..500 {
+            db.execute(&format!("INSERT INTO u VALUES ({i}, 'n{i}')"))
+                .unwrap();
+        }
+        db.execute("CREATE INDEX ON u (id)").unwrap();
+        assert_eq!(db.catalog().get("u").unwrap().indexes.len(), 1);
+
+        // Index access path (id = k) must return the same row as a full scan.
+        let out = db.execute("SELECT id, name FROM u WHERE id = 321").unwrap();
+        assert_eq!(
+            rows_of(&out[0]),
+            &vec![vec![Value::Int(321), Value::Text("n321".into())]]
+        );
+        // Missing key → empty result via the index path.
+        assert_eq!(
+            rows_of(&db.execute("SELECT id FROM u WHERE id = 9999").unwrap()[0]).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn index_maintained_on_insert_and_enforces_uniqueness() {
+        let t = TempDb::new();
+        let mut db = t.open();
+        db.execute("CREATE TABLE u (id INT, name TEXT)").unwrap();
+        db.execute("CREATE INDEX ON u (id)").unwrap();
+        db.execute("INSERT INTO u VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+
+        // Lookup via the index after inserts that maintained it.
+        let out = db.execute("SELECT name FROM u WHERE id = 2").unwrap();
+        assert_eq!(rows_of(&out[0]), &vec![vec![Value::Text("b".into())]]);
+
+        // Duplicate indexed value is rejected (unique constraint).
+        assert!(matches!(
+            db.execute("INSERT INTO u VALUES (1, 'dup')"),
+            Err(EngineError::DuplicateIndexKey)
+        ));
+        // The failed insert was rolled back: id=1 still maps to 'a', count stays 2.
+        assert_eq!(
+            rows_of(&db.execute("SELECT name FROM u WHERE id = 1").unwrap()[0]),
+            &vec![vec![Value::Text("a".into())]]
+        );
+        assert_eq!(
+            rows_of(&db.execute("SELECT id FROM u").unwrap()[0]).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn index_survives_reopen() {
+        let t = TempDb::new();
+        {
+            let mut db = t.open();
+            db.execute("CREATE TABLE u (id INT, v TEXT)").unwrap();
+            db.execute("INSERT INTO u VALUES (10,'x'),(20,'y'),(30,'z')")
+                .unwrap();
+            db.execute("CREATE INDEX ON u (id)").unwrap();
+        }
+        let mut db = t.open();
+        let out = db.execute("SELECT v FROM u WHERE id = 20").unwrap();
+        assert_eq!(rows_of(&out[0]), &vec![vec![Value::Text("y".into())]]);
     }
 }

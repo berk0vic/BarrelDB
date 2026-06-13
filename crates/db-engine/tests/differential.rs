@@ -153,6 +153,42 @@ fn negative_numbers_and_boundaries() {
 }
 
 #[test]
+fn index_path_matches_oracle() {
+    // Build the same table + index on both engines, then run equality lookups
+    // (which BarrelDB answers via its B+tree index path) and compare to SQLite.
+    let paths = TempPaths::new();
+    let mut bdb = Database::open(&paths.db, &paths.log).unwrap();
+    let sconn = rusqlite::Connection::open_in_memory().unwrap();
+
+    for ddl in [
+        "CREATE TABLE acct (id INT, owner TEXT, bal INT)",
+        "CREATE INDEX idx_acct_id ON acct (id)",
+    ] {
+        bdb.execute(ddl).unwrap();
+        sconn.execute(ddl, []).unwrap();
+    }
+    for i in 0..400 {
+        let ins = format!("INSERT INTO acct VALUES ({i}, 'u{}', {})", i % 7, i * 3);
+        bdb.execute(&ins).unwrap();
+        sconn.execute(&ins, []).unwrap();
+    }
+
+    for q in [
+        "SELECT id, owner, bal FROM acct WHERE id = 0",
+        "SELECT owner FROM acct WHERE id = 199",
+        "SELECT bal FROM acct WHERE id = 399",
+        "SELECT id FROM acct WHERE id = 1000",
+        "SELECT id, bal FROM acct WHERE id = 50 AND bal > 100",
+    ] {
+        let mut a = barrel_rows(&mut bdb, q);
+        let mut b = sqlite_rows(&sconn, q);
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "index-path mismatch for: {q}");
+    }
+}
+
+#[test]
 fn spanning_many_pages_matches_oracle() {
     let inserts: Vec<String> = (0..300)
         .map(|i| format!("INSERT INTO big VALUES ({i}, '{}')", "y".repeat(60)))

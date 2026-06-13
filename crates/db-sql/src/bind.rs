@@ -43,6 +43,7 @@ pub fn bind_sql(sql: &str, catalog: &Catalog) -> BindResult<Vec<Plan>> {
 pub fn bind(stmt: &Statement, catalog: &Catalog) -> BindResult<Plan> {
     match stmt {
         Statement::CreateTable(ct) => bind_create_table(&ct.name, &ct.columns),
+        Statement::CreateIndex(ci) => bind_create_index(ci, catalog),
         Statement::Insert(ins) => bind_insert(ins, catalog),
         Statement::Query(q) => bind_select(q, catalog),
         other => Err(SqlError::Unsupported(format!(
@@ -89,6 +90,42 @@ fn bind_create_table(name: &ObjectName, columns: &[sqlparser::ast::ColumnDef]) -
     Ok(Plan::CreateTable {
         name: name_of(name),
         columns: cols,
+    })
+}
+
+fn bind_create_index(ci: &sqlparser::ast::CreateIndex, catalog: &Catalog) -> BindResult<Plan> {
+    let table = name_of(&ci.table_name);
+    let schema = catalog
+        .get(&table)
+        .ok_or_else(|| SqlError::UnknownTable(table.clone()))?;
+    if ci.columns.len() != 1 {
+        return Err(SqlError::Unsupported(
+            "index must be on exactly one column".into(),
+        ));
+    }
+    let col_name = match &ci.columns[0].expr {
+        SqlExpr::Identifier(id) => id.value.clone(),
+        other => {
+            return Err(SqlError::Unsupported(format!(
+                "index column must be a simple column: {other}"
+            )))
+        }
+    };
+    let column = resolve_column(schema, &col_name)?;
+    if schema.columns[column].ty != DataType::Int {
+        return Err(SqlError::Unsupported(
+            "indexes are currently supported only on INT columns".into(),
+        ));
+    }
+    let name = ci
+        .name
+        .as_ref()
+        .map(name_of)
+        .unwrap_or_else(|| format!("idx_{table}_{col_name}"));
+    Ok(Plan::CreateIndex {
+        name,
+        table,
+        column,
     })
 }
 
@@ -333,8 +370,27 @@ mod tests {
             ],
             first_page: 2,
             last_page: 2,
+            indexes: vec![],
         });
         c
+    }
+
+    #[test]
+    fn binds_create_index() {
+        let c = catalog_with_users();
+        let plan = bind_sql("CREATE INDEX ON users (id)", &c).unwrap();
+        match &plan[0] {
+            Plan::CreateIndex { table, column, .. } => {
+                assert_eq!(table, "users");
+                assert_eq!(*column, 0);
+            }
+            _ => panic!("expected CreateIndex"),
+        }
+        // Non-INT index column is rejected for now.
+        assert!(matches!(
+            bind_sql("CREATE INDEX ON users (name)", &c),
+            Err(SqlError::Unsupported(_))
+        ));
     }
 
     #[test]

@@ -140,6 +140,22 @@ pub fn insert(
     }
 }
 
+/// Read a single record by its [`RecordId`], or `None` if the slot is empty
+/// (tombstoned) or out of range. Used for index lookups that resolve a key to a
+/// record location.
+pub fn get(store: &mut RecoverableStore, rid: RecordId) -> Result<Option<Vec<u8>>> {
+    let page = store.get_page(rid.page)?;
+    let i = rid.slot as usize;
+    if i >= slot_count(&page) {
+        return Ok(None);
+    }
+    let (off, len) = slot(&page, i);
+    if len == 0 {
+        return Ok(None);
+    }
+    Ok(Some(page.as_slice()[off..off + len].to_vec()))
+}
+
 /// Scan every live record in the heap starting at `first_page`, in chain/slot
 /// order, returning `(RecordId, bytes)` pairs.
 pub fn scan(store: &mut RecoverableStore, first_page: u64) -> Result<Vec<(RecordId, Vec<u8>)>> {
