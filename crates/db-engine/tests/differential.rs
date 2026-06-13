@@ -1,0 +1,170 @@
+//! Differential tests: run identical SQL against BarrelDB and SQLite and assert
+//! the result sets match. SQLite is the oracle.
+//!
+//! Scope matches BarrelDB's current SQL subset: `INT`/`TEXT` columns, multi-row
+//! `INSERT ... VALUES`, and `SELECT <cols|*> ... WHERE` with comparison and
+//! `AND`/`OR`. (`BOOL` is excluded because SQLite has no native boolean type, so
+//! the canonical forms would differ.) Result rows are sorted before comparison
+//! since neither side guarantees order without `ORDER BY`.
+
+use db_engine::{Database, Outcome};
+use db_sql::Value;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+fn canon_barrel(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::Text(s) => format!("'{s}'"),
+        Value::Bool(b) => b.to_string(),
+    }
+}
+
+fn canon_sqlite(v: &rusqlite::types::Value) -> String {
+    use rusqlite::types::Value as V;
+    match v {
+        V::Null => "NULL".to_string(),
+        V::Integer(i) => i.to_string(),
+        V::Real(f) => f.to_string(),
+        V::Text(s) => format!("'{s}'"),
+        V::Blob(_) => "<blob>".to_string(),
+    }
+}
+
+fn barrel_rows(db: &mut Database, sql: &str) -> Vec<Vec<String>> {
+    match &db.execute(sql).expect("barreldb query")[0] {
+        Outcome::Select { rows, .. } => rows
+            .iter()
+            .map(|r| r.iter().map(canon_barrel).collect())
+            .collect(),
+        other => panic!("expected SELECT, got {other:?}"),
+    }
+}
+
+fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<String>> {
+    let mut stmt = conn.prepare(sql).expect("sqlite prepare");
+    let ncol = stmt.column_count();
+    let mapped = stmt
+        .query_map([], |row| {
+            let mut out = Vec::with_capacity(ncol);
+            for i in 0..ncol {
+                let v: rusqlite::types::Value = row.get(i)?;
+                out.push(canon_sqlite(&v));
+            }
+            Ok(out)
+        })
+        .expect("sqlite query");
+    mapped.map(|r| r.unwrap()).collect()
+}
+
+struct TempPaths {
+    db: std::path::PathBuf,
+    log: std::path::PathBuf,
+}
+impl TempPaths {
+    fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let id = N.fetch_add(1, Ordering::Relaxed);
+        let mut db = std::env::temp_dir();
+        db.push(format!("barreldb-diff-{}-{}.db", std::process::id(), id));
+        let mut log = std::env::temp_dir();
+        log.push(format!("barreldb-diff-{}-{}.log", std::process::id(), id));
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(&log);
+        TempPaths { db, log }
+    }
+}
+impl Drop for TempPaths {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.db);
+        let _ = std::fs::remove_file(&self.log);
+    }
+}
+
+/// Apply DDL + inserts to both engines, then compare every query's sorted rows.
+fn run_case(ddl: &str, inserts: &[&str], queries: &[&str]) {
+    let paths = TempPaths::new();
+    let mut bdb = Database::open(&paths.db, &paths.log).unwrap();
+    let sconn = rusqlite::Connection::open_in_memory().unwrap();
+
+    bdb.execute(ddl).unwrap();
+    sconn.execute(ddl, []).unwrap();
+    for ins in inserts {
+        bdb.execute(ins).unwrap();
+        sconn.execute(ins, []).unwrap();
+    }
+
+    for q in queries {
+        let mut a = barrel_rows(&mut bdb, q);
+        let mut b = sqlite_rows(&sconn, q);
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "result mismatch for query: {q}");
+    }
+}
+
+#[test]
+fn integers_and_text_with_where() {
+    run_case(
+        "CREATE TABLE people (id INT, name TEXT, age INT)",
+        &[
+            "INSERT INTO people VALUES (1,'ada',36),(2,'bob',20),(3,'cara',51)",
+            "INSERT INTO people VALUES (4,'dan',20),(5,'eve',44)",
+        ],
+        &[
+            "SELECT * FROM people",
+            "SELECT name FROM people WHERE age > 30",
+            "SELECT id, name FROM people WHERE age = 20",
+            "SELECT name, age FROM people WHERE id >= 2 AND id <= 4",
+            "SELECT * FROM people WHERE age < 25 OR age > 50",
+            "SELECT name FROM people WHERE name <> 'bob' AND age >= 36",
+            "SELECT id FROM people WHERE name = 'zoe'",
+            "SELECT age FROM people WHERE age >= 20 AND age <= 20",
+        ],
+    );
+}
+
+#[test]
+fn text_ordering_and_equality() {
+    run_case(
+        "CREATE TABLE words (w TEXT, n INT)",
+        &["INSERT INTO words VALUES ('apple',1),('banana',2),('cherry',3),('apple',4)"],
+        &[
+            "SELECT w, n FROM words WHERE w = 'apple'",
+            "SELECT n FROM words WHERE w < 'c'",
+            "SELECT w FROM words WHERE w >= 'banana'",
+            "SELECT * FROM words WHERE w <> 'apple' OR n = 1",
+        ],
+    );
+}
+
+#[test]
+fn negative_numbers_and_boundaries() {
+    run_case(
+        "CREATE TABLE t (k INT, v INT)",
+        &["INSERT INTO t VALUES (-5, 100),(0, 0),(5, -100),(10, 50)"],
+        &[
+            "SELECT * FROM t WHERE k < 0",
+            "SELECT v FROM t WHERE k >= -5 AND k < 10",
+            "SELECT k FROM t WHERE v = 0 OR k = 0",
+            "SELECT * FROM t WHERE k > -100",
+        ],
+    );
+}
+
+#[test]
+fn spanning_many_pages_matches_oracle() {
+    let inserts: Vec<String> = (0..300)
+        .map(|i| format!("INSERT INTO big VALUES ({i}, '{}')", "y".repeat(60)))
+        .collect();
+    let insert_refs: Vec<&str> = inserts.iter().map(|s| s.as_str()).collect();
+    run_case(
+        "CREATE TABLE big (id INT, pad TEXT)",
+        &insert_refs,
+        &[
+            "SELECT id FROM big WHERE id >= 250",
+            "SELECT id FROM big WHERE id = 0 OR id = 299",
+            "SELECT pad FROM big WHERE id = 150",
+        ],
+    );
+}

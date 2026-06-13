@@ -10,3 +10,7 @@ db-core.workspace = true
 db-sql.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# SQLite as a differential-testing oracle (bundled = compiled from source).
+rusqlite = { version = "0.32", features = ["bundled"] }
