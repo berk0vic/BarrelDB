@@ -1,0 +1,14 @@
+[package]
+name = "db-server"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "Network daemon wrapping db-engine (sessions, auth, wire protocol)."
+
+[[bin]]
+name = "db-server"
+path = "src/main.rs"
+
+[dependencies]
+db-engine.workspace = true
+anyhow.workspace = true

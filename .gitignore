@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+*.swp
+.DS_Store
+# Local databases produced while developing/testing the engine.
+*.db
+*.wal

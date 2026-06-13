@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+# TODO: set `repository`/`authors` once the project is named and the repo exists.
+
+[workspace.dependencies]
+# Internal crates (path deps within this workspace).
+db-core = { path = "crates/db-core" }
+db-sql = { path = "crates/db-sql" }
+db-engine = { path = "crates/db-engine" }
+
+# External crates. Hand-built internals depend on a small, well-vetted base.
+thiserror = "2"          # ergonomic error enums
+parking_lot = "0.12"     # fast RwLock/Mutex for page latches & buffer pool
+crc32fast = "1"          # WAL record & page checksums
+bytes = "1"              # zero-copy byte buffers
+sqlparser = "0.52"       # SQL frontend (the one big reuse on the DB side)
+anyhow = "1"             # error plumbing in binaries
+tracing = "0.1"          # structured logging
+tracing-subscriber = "0.3"
+
+[profile.release]
+lto = "thin"
