@@ -17,6 +17,9 @@ pub enum DbError {
     #[error("buffer pool exhausted: all frames are pinned")]
     BufferPoolExhausted,
 
+    #[error("duplicate key in unique index")]
+    DuplicateKey,
+
     #[error("sql error: {0}")]
     Sql(String),
 

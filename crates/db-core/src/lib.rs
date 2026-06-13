@@ -13,6 +13,7 @@
 //!
 //! See `docs/ARCHITECTURE.md` and `docs/adr/` for the design rationale.
 
+pub mod btree;
 pub mod buffer;
 pub mod disk;
 pub mod error;
