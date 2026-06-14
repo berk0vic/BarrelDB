@@ -1,0 +1,40 @@
+# systemd unit for the BarrelDB PostgreSQL-wire server.
+#
+# Install:
+#   sudo cp target/release/db-server /opt/barreldb/db-server
+#   sudo cp deploy/barreldb.service /etc/systemd/system/barreldb.service
+#   sudo useradd --system --no-create-home barreldb
+#   sudo mkdir -p /var/lib/barreldb && sudo chown barreldb /var/lib/barreldb
+#   # edit the Environment= lines below (password, TLS cert/key), then:
+#   sudo systemctl enable --now barreldb
+#   journalctl -u barreldb -f
+#
+# The server refuses to bind a non-loopback address without BARRELDB_USER/PASSWORD.
+
+[Unit]
+Description=BarrelDB server (PostgreSQL wire protocol)
+After=network.target
+
+[Service]
+User=barreldb
+# Bind address. Use 127.0.0.1:5432 for SSH-tunnel-only access.
+Environment=BARRELDB_LISTEN=0.0.0.0:5432
+# SCRAM-SHA-256 credentials (required for non-loopback). Use a long random secret.
+Environment=BARRELDB_USER=admin
+Environment=BARRELDB_PASSWORD=change-me-to-a-long-random-secret
+# TLS (recommended for public exposure). Comment out for plaintext/localhost.
+Environment=BARRELDB_TLS_CERT=/etc/barreldb/fullchain.pem
+Environment=BARRELDB_TLS_KEY=/etc/barreldb/privkey.pem
+# Database base path (creates <path>.db and <path>.wal).
+ExecStart=/opt/barreldb/db-server /var/lib/barreldb/data
+Restart=on-failure
+RestartSec=2
+
+# Hardening.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/barreldb
+
+[Install]
+WantedBy=multi-user.target
