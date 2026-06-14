@@ -10,8 +10,9 @@ use crate::catalog::{Catalog, Column, TableSchema};
 use crate::plan::{BinOp, Expr, Plan};
 use crate::value::{DataType, Value};
 use sqlparser::ast::{
-    BinaryOperator, DataType as SqlDataType, Expr as SqlExpr, ObjectName, Query, SelectItem,
-    SetExpr, Statement, TableFactor, UnaryOperator, Value as SqlValue,
+    Assignment, AssignmentTarget, BinaryOperator, DataType as SqlDataType, Expr as SqlExpr,
+    FromTable, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
+    UnaryOperator, Value as SqlValue,
 };
 
 /// Errors produced while binding (or parsing) SQL.
@@ -45,6 +46,14 @@ pub fn bind(stmt: &Statement, catalog: &Catalog) -> BindResult<Plan> {
         Statement::CreateTable(ct) => bind_create_table(&ct.name, &ct.columns),
         Statement::CreateIndex(ci) => bind_create_index(ci, catalog),
         Statement::Insert(ins) => bind_insert(ins, catalog),
+        Statement::Delete(del) => bind_delete(del, catalog),
+        Statement::Update {
+            table,
+            assignments,
+            selection,
+            from,
+            ..
+        } => bind_update(table, assignments, selection, from, catalog),
         Statement::Query(q) => bind_select(q, catalog),
         Statement::StartTransaction { .. } => Ok(Plan::Begin),
         Statement::Commit { .. } => Ok(Plan::Commit),
@@ -71,6 +80,10 @@ fn map_data_type(dt: &SqlDataType) -> BindResult<DataType> {
         | SqlDataType::Varchar(_)
         | SqlDataType::Char(_) => Ok(DataType::Text),
         SqlDataType::Boolean | SqlDataType::Bool => Ok(DataType::Bool),
+        SqlDataType::Blob(_)
+        | SqlDataType::Binary(_)
+        | SqlDataType::Varbinary(_)
+        | SqlDataType::Bytea => Ok(DataType::Blob),
         other => Err(SqlError::Unsupported(format!("column type {other}"))),
     }
 }
@@ -183,6 +196,77 @@ fn bind_insert(ins: &sqlparser::ast::Insert, catalog: &Catalog) -> BindResult<Pl
         rows.push(row);
     }
     Ok(Plan::Insert { table, rows })
+}
+
+fn table_of(twj: &TableWithJoins) -> BindResult<String> {
+    if !twj.joins.is_empty() {
+        return Err(SqlError::Unsupported("joins are not supported".into()));
+    }
+    match &twj.relation {
+        TableFactor::Table { name, .. } => Ok(name_of(name)),
+        other => Err(SqlError::Unsupported(format!("unsupported table: {other}"))),
+    }
+}
+
+fn bind_delete(del: &sqlparser::ast::Delete, catalog: &Catalog) -> BindResult<Plan> {
+    let tables = match &del.from {
+        FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t,
+    };
+    if tables.len() != 1 {
+        return Err(SqlError::Unsupported(
+            "DELETE must target exactly one table".into(),
+        ));
+    }
+    let table = table_of(&tables[0])?;
+    let schema = catalog
+        .get(&table)
+        .ok_or_else(|| SqlError::UnknownTable(table.clone()))?;
+    let filter = match &del.selection {
+        Some(e) => Some(bind_expr(e, schema)?),
+        None => None,
+    };
+    Ok(Plan::Delete { table, filter })
+}
+
+fn bind_update(
+    table: &TableWithJoins,
+    assignments: &[Assignment],
+    selection: &Option<SqlExpr>,
+    from: &Option<TableWithJoins>,
+    catalog: &Catalog,
+) -> BindResult<Plan> {
+    if from.is_some() {
+        return Err(SqlError::Unsupported(
+            "UPDATE ... FROM is not supported".into(),
+        ));
+    }
+    let table = table_of(table)?;
+    let schema = catalog
+        .get(&table)
+        .ok_or_else(|| SqlError::UnknownTable(table.clone()))?;
+    let mut binds = Vec::with_capacity(assignments.len());
+    for a in assignments {
+        let col_name = match &a.target {
+            AssignmentTarget::ColumnName(obj) => name_of(obj),
+            other => {
+                return Err(SqlError::Unsupported(format!(
+                    "unsupported assignment target: {other}"
+                )))
+            }
+        };
+        let col = resolve_column(schema, &col_name)?;
+        let value = bind_expr(&a.value, schema)?;
+        binds.push((col, value));
+    }
+    let filter = match selection {
+        Some(e) => Some(bind_expr(e, schema)?),
+        None => None,
+    };
+    Ok(Plan::Update {
+        table,
+        assignments: binds,
+        filter,
+    })
 }
 
 fn bind_select(q: &Query, catalog: &Catalog) -> BindResult<Plan> {
@@ -333,6 +417,9 @@ fn value_from_sql(v: &SqlValue) -> BindResult<Value> {
         }
         SqlValue::Boolean(b) => Ok(Value::Bool(*b)),
         SqlValue::Null => Ok(Value::Null),
+        SqlValue::HexStringLiteral(h) => crate::value::hex_decode(h)
+            .map(Value::Blob)
+            .ok_or_else(|| SqlError::TypeError(format!("invalid hex literal X'{h}'"))),
         other => Err(SqlError::Unsupported(format!("literal: {other}"))),
     }
 }
@@ -342,7 +429,8 @@ fn coerce(v: Value, ty: DataType) -> BindResult<Value> {
         (Value::Null, _) => Ok(Value::Null),
         (Value::Int(_), DataType::Int)
         | (Value::Text(_), DataType::Text)
-        | (Value::Bool(_), DataType::Bool) => Ok(v),
+        | (Value::Bool(_), DataType::Bool)
+        | (Value::Blob(_), DataType::Blob) => Ok(v),
         _ => Err(SqlError::TypeError(format!(
             "cannot store {v} in a {ty} column"
         ))),

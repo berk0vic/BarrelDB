@@ -9,6 +9,8 @@ pub enum DataType {
     Int,
     Text,
     Bool,
+    /// Arbitrary binary data.
+    Blob,
 }
 
 impl fmt::Display for DataType {
@@ -17,6 +19,7 @@ impl fmt::Display for DataType {
             DataType::Int => write!(f, "INT"),
             DataType::Text => write!(f, "TEXT"),
             DataType::Bool => write!(f, "BOOL"),
+            DataType::Blob => write!(f, "BLOB"),
         }
     }
 }
@@ -28,6 +31,7 @@ pub enum Value {
     Int(i64),
     Text(String),
     Bool(bool),
+    Blob(Vec<u8>),
 }
 
 impl Value {
@@ -38,6 +42,7 @@ impl Value {
             Value::Int(_) => Some(DataType::Int),
             Value::Text(_) => Some(DataType::Text),
             Value::Bool(_) => Some(DataType::Bool),
+            Value::Blob(_) => Some(DataType::Blob),
         }
     }
 
@@ -55,8 +60,26 @@ impl fmt::Display for Value {
             Value::Int(i) => write!(f, "{i}"),
             Value::Text(s) => write!(f, "{s}"),
             Value::Bool(b) => write!(f, "{b}"),
+            Value::Blob(b) => {
+                write!(f, "X'")?;
+                for byte in b {
+                    write!(f, "{byte:02x}")?;
+                }
+                write!(f, "'")
+            }
         }
     }
+}
+
+/// Decode a hex string (as in a SQL `X'..'` literal) into bytes.
+pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// Errors from tuple decoding.
@@ -89,6 +112,10 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
             Value::Text(s) => {
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
+            }
+            Value::Blob(b) => {
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                out.extend_from_slice(b);
             }
         }
     }
@@ -130,6 +157,14 @@ pub fn decode_row(bytes: &[u8], types: &[DataType]) -> Result<Vec<Value>, CodecE
                 let sraw = bytes.get(pos..pos + len).ok_or(CodecError::Truncated)?;
                 let s = std::str::from_utf8(sraw).map_err(|_| CodecError::BadUtf8)?;
                 out.push(Value::Text(s.to_string()));
+                pos += len;
+            }
+            DataType::Blob => {
+                let lraw = bytes.get(pos..pos + 4).ok_or(CodecError::Truncated)?;
+                let len = u32::from_le_bytes(lraw.try_into().unwrap()) as usize;
+                pos += 4;
+                let braw = bytes.get(pos..pos + len).ok_or(CodecError::Truncated)?;
+                out.push(Value::Blob(braw.to_vec()));
                 pos += len;
             }
         }

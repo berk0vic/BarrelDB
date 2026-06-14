@@ -17,6 +17,10 @@ fn canon_barrel(v: &Value) -> String {
         Value::Int(i) => i.to_string(),
         Value::Text(s) => format!("'{s}'"),
         Value::Bool(b) => b.to_string(),
+        Value::Blob(b) => format!(
+            "x{}",
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        ),
     }
 }
 
@@ -150,6 +154,38 @@ fn negative_numbers_and_boundaries() {
             "SELECT * FROM t WHERE k > -100",
         ],
     );
+}
+
+#[test]
+fn delete_and_update_match_oracle() {
+    let paths = TempPaths::new();
+    let mut bdb = Database::open(&paths.db, &paths.log).unwrap();
+    let sconn = rusqlite::Connection::open_in_memory().unwrap();
+
+    let setup = [
+        "CREATE TABLE t (id INT, grp INT, label TEXT)",
+        "INSERT INTO t VALUES (1,1,'a'),(2,1,'b'),(3,2,'c'),(4,2,'d'),(5,3,'e')",
+        "DELETE FROM t WHERE grp = 2",
+        "UPDATE t SET label = 'X' WHERE id = 1",
+        "UPDATE t SET grp = 9 WHERE grp = 3",
+    ];
+    for sql in setup {
+        bdb.execute(sql).unwrap();
+        sconn.execute(sql, []).unwrap();
+    }
+
+    for q in [
+        "SELECT id, grp, label FROM t",
+        "SELECT id FROM t WHERE grp = 9",
+        "SELECT label FROM t WHERE id = 1",
+        "SELECT id FROM t WHERE grp = 2",
+    ] {
+        let mut a = barrel_rows(&mut bdb, q);
+        let mut b = sqlite_rows(&sconn, q);
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "DML mismatch for: {q}");
+    }
 }
 
 #[test]

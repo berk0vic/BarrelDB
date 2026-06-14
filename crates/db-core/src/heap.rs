@@ -140,6 +140,13 @@ pub fn insert(
     }
 }
 
+/// Delete a record by [`RecordId`], tombstoning its slot (setting `len = 0`).
+/// The slot directory keeps its place; scans and [`get`] skip tombstones.
+pub fn delete(store: &mut RecoverableStore, txn: u64, rid: RecordId) -> Result<()> {
+    let len_off = SLOT_DIR_START + rid.slot as usize * SLOT_SIZE + 2;
+    store.update(txn, rid.page, len_off as u32, &0u16.to_le_bytes())
+}
+
 /// Read a single record by its [`RecordId`], or `None` if the slot is empty
 /// (tombstoned) or out of range. Used for index lookups that resolve a key to a
 /// record location.

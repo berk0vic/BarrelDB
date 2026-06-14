@@ -62,6 +62,15 @@ pub enum Plan {
         /// Optional `WHERE` predicate.
         filter: Option<Expr>,
     },
+    /// `DELETE FROM table [WHERE filter]`.
+    Delete { table: String, filter: Option<Expr> },
+    /// `UPDATE table SET col = expr, ... [WHERE filter]`.
+    Update {
+        table: String,
+        /// `(column_index, value_expr)` assignments.
+        assignments: Vec<(usize, Expr)>,
+        filter: Option<Expr>,
+    },
     /// `BEGIN` / `START TRANSACTION`.
     Begin,
     /// `COMMIT`.

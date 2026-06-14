@@ -77,6 +77,8 @@ fn print_outcome(out: &Outcome) {
     match out {
         Outcome::CreateTable { name } => println!("CREATE TABLE {name}"),
         Outcome::Insert { count } => println!("INSERT {count}"),
+        Outcome::Delete { count } => println!("DELETE {count}"),
+        Outcome::Update { count } => println!("UPDATE {count}"),
         Outcome::Select { columns, rows } => print_table(columns, rows),
         Outcome::Begin => println!("BEGIN"),
         Outcome::Commit => println!("COMMIT"),

@@ -245,6 +245,29 @@ fn insert_rec(
     }
 }
 
+/// Remove `key` from the tree, returning whether it was present. Leaves are not
+/// rebalanced (they may underflow), which keeps deletes cheap and searches
+/// correct; re-inserting a previously deleted key works normally.
+pub fn delete(store: &mut RecoverableStore, txn: u64, root: u64, key: i64) -> Result<bool> {
+    let leaf = find_leaf(store, root, key)?;
+    match read_node(&store.get_page(leaf)?) {
+        Node::Leaf {
+            mut keys,
+            mut vals,
+            next,
+        } => match keys.binary_search(&key) {
+            Ok(pos) => {
+                keys.remove(pos);
+                vals.remove(pos);
+                write_node(store, txn, leaf, &Node::Leaf { keys, vals, next })?;
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        },
+        Node::Internal { .. } => unreachable!("find_leaf returned an internal node"),
+    }
+}
+
 fn find_leaf(store: &mut RecoverableStore, root: u64, key: i64) -> Result<u64> {
     let mut page = root;
     loop {

@@ -82,6 +82,10 @@ pub enum Outcome {
     CreateTable { name: String },
     /// `INSERT` added `count` rows.
     Insert { count: usize },
+    /// `DELETE` removed `count` rows.
+    Delete { count: usize },
+    /// `UPDATE` modified `count` rows.
+    Update { count: usize },
     /// `SELECT` produced rows under the given column headers.
     Select {
         columns: Vec<String>,
@@ -286,6 +290,14 @@ impl Database {
 
             Plan::Insert { table, rows } => self.run_insert(table, rows, txn),
 
+            Plan::Delete { table, filter } => self.run_delete(table, filter, txn),
+
+            Plan::Update {
+                table,
+                assignments,
+                filter,
+            } => self.run_update(table, assignments, filter, txn),
+
             Plan::Select {
                 table,
                 projection,
@@ -372,6 +384,104 @@ impl Database {
             self.catalog = new_cat;
         }
         Ok(Outcome::Insert { count })
+    }
+
+    fn run_delete(
+        &mut self,
+        table: String,
+        filter: Option<Expr>,
+        txn: u64,
+    ) -> Result<Outcome, EngineError> {
+        let (types, first, indexes) = {
+            let schema = self
+                .catalog
+                .get(&table)
+                .ok_or_else(|| EngineError::UnknownTable(table.clone()))?;
+            (
+                schema.column_types(),
+                schema.first_page,
+                schema.indexes.clone(),
+            )
+        };
+        let mut count = 0;
+        for (rid, bytes) in heap::scan(&mut self.store, first)? {
+            let row = decode_row(&bytes, &types)?;
+            let matches = filter
+                .as_ref()
+                .is_none_or(|e| eval::eval(e, &row).is_truthy());
+            if matches {
+                heap::delete(&mut self.store, txn, rid)?;
+                for ix in &indexes {
+                    if let Value::Int(k) = row[ix.column] {
+                        btree::delete(&mut self.store, txn, ix.root_page, k)?;
+                    }
+                }
+                count += 1;
+            }
+        }
+        Ok(Outcome::Delete { count })
+    }
+
+    fn run_update(
+        &mut self,
+        table: String,
+        assignments: Vec<(usize, Expr)>,
+        filter: Option<Expr>,
+        txn: u64,
+    ) -> Result<Outcome, EngineError> {
+        let (types, first, orig_last, indexes) = {
+            let schema = self
+                .catalog
+                .get(&table)
+                .ok_or_else(|| EngineError::UnknownTable(table.clone()))?;
+            (
+                schema.column_types(),
+                schema.first_page,
+                schema.last_page,
+                schema.indexes.clone(),
+            )
+        };
+        let mut last = orig_last;
+        let mut count = 0;
+        for (rid, bytes) in heap::scan(&mut self.store, first)? {
+            let row = decode_row(&bytes, &types)?;
+            let matches = filter
+                .as_ref()
+                .is_none_or(|e| eval::eval(e, &row).is_truthy());
+            if !matches {
+                continue;
+            }
+            // New row: assignments are evaluated against the *old* row.
+            let mut new_row = row.clone();
+            for (col, expr) in &assignments {
+                new_row[*col] = eval::eval(expr, &row);
+            }
+            // Delete the old version (heap + indexes), then insert the new one.
+            heap::delete(&mut self.store, txn, rid)?;
+            for ix in &indexes {
+                if let Value::Int(k) = row[ix.column] {
+                    btree::delete(&mut self.store, txn, ix.root_page, k)?;
+                }
+            }
+            let (nrid, new_last) = heap::insert(&mut self.store, txn, last, &encode_row(&new_row))?;
+            if let Some(np) = new_last {
+                last = np;
+            }
+            for ix in &indexes {
+                if let Value::Int(k) = new_row[ix.column] {
+                    btree::insert(&mut self.store, txn, ix.root_page, k, pack_rid(nrid))
+                        .map_err(map_index_err)?;
+                }
+            }
+            count += 1;
+        }
+        if last != orig_last {
+            let mut new_cat = self.catalog.clone();
+            new_cat.get_mut(&table).unwrap().last_page = last;
+            catalog_store::save(&mut self.store, txn, &new_cat)?;
+            self.catalog = new_cat;
+        }
+        Ok(Outcome::Update { count })
     }
 
     fn run_select(
@@ -706,6 +816,79 @@ mod tests {
             rows_of(&db.execute("SELECT id FROM t").unwrap()[0]).len(),
             2
         );
+    }
+
+    #[test]
+    fn delete_removes_matching_rows() {
+        let t = TempDb::new();
+        let mut db = t.open();
+        db.execute("CREATE TABLE t (id INT, v TEXT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c')")
+            .unwrap();
+        assert_eq!(
+            db.execute("DELETE FROM t WHERE id = 2").unwrap()[0],
+            Outcome::Delete { count: 1 }
+        );
+        let out = db.execute("SELECT id FROM t").unwrap();
+        let mut ids: Vec<_> = rows_of(&out[0]).iter().map(|r| r[0].clone()).collect();
+        ids.sort_by_key(|v| match v {
+            Value::Int(i) => *i,
+            _ => 0,
+        });
+        assert_eq!(ids, vec![Value::Int(1), Value::Int(3)]);
+    }
+
+    #[test]
+    fn update_modifies_matching_rows_and_keeps_index() {
+        let t = TempDb::new();
+        let mut db = t.open();
+        db.execute("CREATE TABLE t (id INT, v TEXT)").unwrap();
+        db.execute("CREATE INDEX ON t (id)").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'a'),(2,'b')").unwrap();
+        assert_eq!(
+            db.execute("UPDATE t SET v = 'B' WHERE id = 2").unwrap()[0],
+            Outcome::Update { count: 1 }
+        );
+        // Index still resolves id=2 to its (new) record after the update.
+        let out = db.execute("SELECT v FROM t WHERE id = 2").unwrap();
+        assert_eq!(rows_of(&out[0]), &vec![vec![Value::Text("B".into())]]);
+        let out = db.execute("SELECT v FROM t WHERE id = 1").unwrap();
+        assert_eq!(rows_of(&out[0]), &vec![vec![Value::Text("a".into())]]);
+    }
+
+    #[test]
+    fn delete_then_reinsert_same_indexed_key_works() {
+        let t = TempDb::new();
+        let mut db = t.open();
+        db.execute("CREATE TABLE t (id INT)").unwrap();
+        db.execute("CREATE INDEX ON t (id)").unwrap();
+        db.execute("INSERT INTO t VALUES (5)").unwrap();
+        db.execute("DELETE FROM t WHERE id = 5").unwrap();
+        // The index entry was removed, so re-inserting the same key must succeed.
+        db.execute("INSERT INTO t VALUES (5)").unwrap();
+        let out = db.execute("SELECT id FROM t WHERE id = 5").unwrap();
+        assert_eq!(rows_of(&out[0]), &vec![vec![Value::Int(5)]]);
+        assert_eq!(
+            rows_of(&db.execute("SELECT id FROM t").unwrap()[0]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn blob_values_roundtrip_and_filter() {
+        let t = TempDb::new();
+        let mut db = t.open();
+        db.execute("CREATE TABLE b (id INT, data BLOB)").unwrap();
+        db.execute("INSERT INTO b VALUES (1, X'deadbeef'), (2, X'00ff')")
+            .unwrap();
+        let out = db.execute("SELECT data FROM b WHERE id = 1").unwrap();
+        assert_eq!(
+            rows_of(&out[0]),
+            &vec![vec![Value::Blob(vec![0xde, 0xad, 0xbe, 0xef])]]
+        );
+        // BLOB equality in WHERE.
+        let out = db.execute("SELECT id FROM b WHERE data = X'00ff'").unwrap();
+        assert_eq!(rows_of(&out[0]), &vec![vec![Value::Int(2)]]);
     }
 
     #[test]
