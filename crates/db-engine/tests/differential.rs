@@ -17,10 +17,23 @@ fn canon_barrel(v: &Value) -> String {
         Value::Int(i) => i.to_string(),
         Value::Text(s) => format!("'{s}'"),
         Value::Bool(b) => b.to_string(),
+        Value::Float(x) => x.to_string(),
         Value::Blob(b) => format!(
             "x{}",
             b.iter().map(|x| format!("{x:02x}")).collect::<String>()
         ),
+    }
+}
+
+/// Extract a single scalar cell (row 0, col 0) as f64 from a BarrelDB query.
+fn barrel_scalar(db: &mut Database, sql: &str) -> f64 {
+    match &db.execute(sql).unwrap()[0] {
+        Outcome::Select { rows, .. } => match &rows[0][0] {
+            Value::Float(x) => *x,
+            Value::Int(i) => *i as f64,
+            other => panic!("expected number, got {other:?}"),
+        },
+        other => panic!("expected SELECT, got {other:?}"),
     }
 }
 
@@ -154,6 +167,44 @@ fn negative_numbers_and_boundaries() {
             "SELECT * FROM t WHERE k > -100",
         ],
     );
+}
+
+#[test]
+fn avg_and_real_match_oracle() {
+    let paths = TempPaths::new();
+    let mut bdb = Database::open(&paths.db, &paths.log).unwrap();
+    let sconn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE m (id INT, score REAL)",
+        "INSERT INTO m VALUES (1, 10.0),(2, 3.5),(3, 7.25),(4, 100.0)",
+    ] {
+        bdb.execute(sql).unwrap();
+        sconn.execute(sql, []).unwrap();
+    }
+    // AVG/SUM over REAL — compared numerically to avoid float-formatting differences.
+    for q in [
+        "SELECT AVG(score) FROM m",
+        "SELECT SUM(score) FROM m",
+        "SELECT AVG(id) FROM m",
+        "SELECT MIN(score) FROM m",
+        "SELECT MAX(score) FROM m",
+    ] {
+        let a = barrel_scalar(&mut bdb, q);
+        let b: f64 = sconn.query_row(q, [], |r| r.get(0)).unwrap();
+        assert!(
+            (a - b).abs() < 1e-9,
+            "AVG/REAL mismatch for {q}: {a} vs {b}"
+        );
+    }
+    // REAL equality/range in WHERE.
+    let out = bdb
+        .execute("SELECT id FROM m WHERE score > 7.0 AND score < 50.0")
+        .unwrap();
+    let ids = match &out[0] {
+        Outcome::Select { rows, .. } => rows.len(),
+        _ => 0,
+    };
+    assert_eq!(ids, 2); // 10.0 and 7.25
 }
 
 #[test]

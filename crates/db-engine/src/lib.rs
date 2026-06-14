@@ -56,23 +56,22 @@ fn index_equality(expr: &Expr) -> Option<(usize, i64)> {
 }
 
 /// Accumulator for one aggregate over a group.
+#[derive(Default)]
 struct AggAccum {
     count: u64,
-    sum: i64,
-    sum_any: bool,
+    i_sum: i64,
+    f_sum: f64,
+    saw_int: bool,
+    saw_float: bool,
+    avg_sum: f64,
+    avg_n: u64,
     min: Option<Value>,
     max: Option<Value>,
 }
 
 impl AggAccum {
     fn new() -> Self {
-        AggAccum {
-            count: 0,
-            sum: 0,
-            sum_any: false,
-            min: None,
-            max: None,
-        }
+        Self::default()
     }
 
     fn update(&mut self, spec: &AggSpec, row: &[Value]) {
@@ -81,14 +80,28 @@ impl AggAccum {
                 Some(c) if matches!(row[c], Value::Null) => {} // COUNT(col) skips NULLs
                 _ => self.count += 1,
             },
-            AggFunc::Sum => {
-                if let Some(c) = spec.column {
-                    if let Value::Int(v) = &row[c] {
-                        self.sum += *v;
-                        self.sum_any = true;
-                    }
+            AggFunc::Sum => match spec.column.map(|c| &row[c]) {
+                Some(Value::Int(v)) => {
+                    self.i_sum += *v;
+                    self.saw_int = true;
                 }
-            }
+                Some(Value::Float(v)) => {
+                    self.f_sum += *v;
+                    self.saw_float = true;
+                }
+                _ => {}
+            },
+            AggFunc::Avg => match spec.column.map(|c| &row[c]) {
+                Some(Value::Int(v)) => {
+                    self.avg_sum += *v as f64;
+                    self.avg_n += 1;
+                }
+                Some(Value::Float(v)) => {
+                    self.avg_sum += *v;
+                    self.avg_n += 1;
+                }
+                _ => {}
+            },
             AggFunc::Min => {
                 if let Some(c) = spec.column {
                     self.fold(&row[c], true);
@@ -123,8 +136,17 @@ impl AggAccum {
         match spec.func {
             AggFunc::Count => Value::Int(self.count as i64),
             AggFunc::Sum => {
-                if self.sum_any {
-                    Value::Int(self.sum)
+                if self.saw_float {
+                    Value::Float(self.f_sum + self.i_sum as f64)
+                } else if self.saw_int {
+                    Value::Int(self.i_sum)
+                } else {
+                    Value::Null
+                }
+            }
+            AggFunc::Avg => {
+                if self.avg_n > 0 {
+                    Value::Float(self.avg_sum / self.avg_n as f64)
                 } else {
                     Value::Null
                 }

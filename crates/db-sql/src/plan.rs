@@ -42,6 +42,7 @@ pub enum AggFunc {
     Sum,
     Min,
     Max,
+    Avg,
 }
 
 /// One aggregate to compute: the function and its argument column (`None` for

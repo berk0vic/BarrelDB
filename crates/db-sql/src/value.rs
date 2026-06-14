@@ -11,6 +11,8 @@ pub enum DataType {
     Bool,
     /// Arbitrary binary data.
     Blob,
+    /// 64-bit floating point.
+    Real,
 }
 
 impl fmt::Display for DataType {
@@ -20,6 +22,7 @@ impl fmt::Display for DataType {
             DataType::Text => write!(f, "TEXT"),
             DataType::Bool => write!(f, "BOOL"),
             DataType::Blob => write!(f, "BLOB"),
+            DataType::Real => write!(f, "REAL"),
         }
     }
 }
@@ -32,6 +35,7 @@ pub enum Value {
     Text(String),
     Bool(bool),
     Blob(Vec<u8>),
+    Float(f64),
 }
 
 impl Value {
@@ -43,6 +47,7 @@ impl Value {
             Value::Text(_) => Some(DataType::Text),
             Value::Bool(_) => Some(DataType::Bool),
             Value::Blob(_) => Some(DataType::Blob),
+            Value::Float(_) => Some(DataType::Real),
         }
     }
 
@@ -60,6 +65,7 @@ impl fmt::Display for Value {
             Value::Int(i) => write!(f, "{i}"),
             Value::Text(s) => write!(f, "{s}"),
             Value::Bool(b) => write!(f, "{b}"),
+            Value::Float(x) => write!(f, "{x}"),
             Value::Blob(b) => {
                 write!(f, "X'")?;
                 for byte in b {
@@ -108,6 +114,7 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
         match v {
             Value::Null => unreachable!(),
             Value::Int(x) => out.extend_from_slice(&x.to_le_bytes()),
+            Value::Float(x) => out.extend_from_slice(&x.to_le_bytes()),
             Value::Bool(b) => out.push(*b as u8),
             Value::Text(s) => {
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -149,6 +156,11 @@ pub fn decode_row(bytes: &[u8], types: &[DataType]) -> Result<Vec<Value>, CodecE
                 let b = *bytes.get(pos).ok_or(CodecError::Truncated)?;
                 out.push(Value::Bool(b != 0));
                 pos += 1;
+            }
+            DataType::Real => {
+                let raw = bytes.get(pos..pos + 8).ok_or(CodecError::Truncated)?;
+                out.push(Value::Float(f64::from_le_bytes(raw.try_into().unwrap())));
+                pos += 8;
             }
             DataType::Text => {
                 let lraw = bytes.get(pos..pos + 4).ok_or(CodecError::Truncated)?;

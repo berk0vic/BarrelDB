@@ -51,18 +51,12 @@ pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
         match v {
             Value::Null => 0,
             Value::Bool(_) => 1,
-            Value::Int(_) => 2,
+            Value::Int(_) | Value::Float(_) => 2, // numbers sort together
             Value::Text(_) => 3,
             Value::Blob(_) => 4,
         }
     }
-    match (a, b) {
-        (Value::Int(x), Value::Int(y)) => x.cmp(y),
-        (Value::Text(x), Value::Text(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
-        _ => rank(a).cmp(&rank(b)),
-    }
+    compare(a, b).unwrap_or_else(|| rank(a).cmp(&rank(b)))
 }
 
 fn compare(l: &Value, r: &Value) -> Option<Ordering> {
@@ -71,7 +65,11 @@ fn compare(l: &Value, r: &Value) -> Option<Ordering> {
         (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
         (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
         (Value::Blob(a), Value::Blob(b)) => Some(a.cmp(b)),
-        _ => None, // NULL or mismatched types
+        // Numeric comparisons, including mixed Int/Float.
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
+        (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
+        _ => None, // NULL or incomparable types
     }
 }
 

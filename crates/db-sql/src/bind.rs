@@ -85,6 +85,10 @@ fn map_data_type(dt: &SqlDataType) -> BindResult<DataType> {
         | SqlDataType::Binary(_)
         | SqlDataType::Varbinary(_)
         | SqlDataType::Bytea => Ok(DataType::Blob),
+        SqlDataType::Real
+        | SqlDataType::Float(_)
+        | SqlDataType::Double
+        | SqlDataType::DoublePrecision => Ok(DataType::Real),
         other => Err(SqlError::Unsupported(format!("column type {other}"))),
     }
 }
@@ -472,11 +476,7 @@ fn parse_aggregate(f: &Function, schema: &TableSchema) -> BindResult<(AggSpec, S
         "SUM" => AggFunc::Sum,
         "MIN" => AggFunc::Min,
         "MAX" => AggFunc::Max,
-        "AVG" => {
-            return Err(SqlError::Unsupported(
-                "AVG is not supported yet (no float type)".into(),
-            ))
-        }
+        "AVG" => AggFunc::Avg,
         other => return Err(SqlError::Unsupported(format!("aggregate function {other}"))),
     };
     let args = match &f.args {
@@ -575,6 +575,11 @@ fn eval_literal(expr: &SqlExpr) -> BindResult<Value> {
 
 fn value_from_sql(v: &SqlValue) -> BindResult<Value> {
     match v {
+        // A decimal point or exponent makes it a float; otherwise an integer.
+        SqlValue::Number(s, _) if s.contains('.') || s.contains(['e', 'E']) => s
+            .parse::<f64>()
+            .map(Value::Float)
+            .map_err(|_| SqlError::TypeError(format!("invalid number literal '{s}'"))),
         SqlValue::Number(s, _) => s
             .parse::<i64>()
             .map(Value::Int)
@@ -597,7 +602,10 @@ fn coerce(v: Value, ty: DataType) -> BindResult<Value> {
         (Value::Int(_), DataType::Int)
         | (Value::Text(_), DataType::Text)
         | (Value::Bool(_), DataType::Bool)
-        | (Value::Blob(_), DataType::Blob) => Ok(v),
+        | (Value::Blob(_), DataType::Blob)
+        | (Value::Float(_), DataType::Real) => Ok(v),
+        // An integer literal is accepted into a REAL column.
+        (Value::Int(i), DataType::Real) => Ok(Value::Float(*i as f64)),
         _ => Err(SqlError::TypeError(format!(
             "cannot store {v} in a {ty} column"
         ))),
