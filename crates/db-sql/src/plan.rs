@@ -104,6 +104,18 @@ pub enum Plan {
         output_names: Vec<String>,
         filter: Option<Expr>,
     },
+    /// Two-table inner join. The executor concatenates each matching left+right
+    /// row and applies `filter` (the merged `ON` + `WHERE`) over the combined row.
+    Join {
+        left_table: String,
+        right_table: String,
+        /// Number of columns in the left table (where the right's columns begin).
+        left_cols: usize,
+        /// Output column indices into the combined (left ++ right) row.
+        projection: Vec<usize>,
+        output_names: Vec<String>,
+        filter: Option<Expr>,
+    },
     /// `DELETE FROM table [WHERE filter]`.
     Delete { table: String, filter: Option<Expr> },
     /// `UPDATE table SET col = expr, ... [WHERE filter]`.

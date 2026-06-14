@@ -170,6 +170,35 @@ fn negative_numbers_and_boundaries() {
 }
 
 #[test]
+fn inner_joins_match_oracle() {
+    let paths = TempPaths::new();
+    let mut bdb = Database::open(&paths.db, &paths.log).unwrap();
+    let sconn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE users (id INT, name TEXT)",
+        "CREATE TABLE orders (uid INT, item TEXT, qty INT)",
+        "INSERT INTO users VALUES (1,'ada'),(2,'bob'),(3,'cara')",
+        "INSERT INTO orders VALUES (1,'book',2),(1,'pen',5),(2,'lamp',1),(9,'ghost',1)",
+    ] {
+        bdb.execute(sql).unwrap();
+        sconn.execute(sql, []).unwrap();
+    }
+    for q in [
+        "SELECT users.name, orders.item FROM users JOIN orders ON users.id = orders.uid",
+        "SELECT name, item, qty FROM users JOIN orders ON id = uid",
+        "SELECT users.name, orders.qty FROM users, orders WHERE users.id = orders.uid AND orders.qty >= 2",
+        "SELECT * FROM users JOIN orders ON users.id = orders.uid",
+        "SELECT name FROM users JOIN orders ON id = uid WHERE qty > 1",
+    ] {
+        let mut a = barrel_rows(&mut bdb, q);
+        let mut b = sqlite_rows(&sconn, q);
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "JOIN mismatch for: {q}");
+    }
+}
+
+#[test]
 fn avg_and_real_match_oracle() {
     let paths = TempPaths::new();
     let mut bdb = Database::open(&paths.db, &paths.log).unwrap();

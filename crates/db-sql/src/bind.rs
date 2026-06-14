@@ -11,9 +11,9 @@ use crate::plan::{AggFunc, AggSpec, BinOp, Expr, OutputItem, Plan};
 use crate::value::{DataType, Value};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, DataType as SqlDataType, Expr as SqlExpr,
-    FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, ObjectName,
-    Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UnaryOperator,
-    Value as SqlValue,
+    FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
+    JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, Statement,
+    TableFactor, TableWithJoins, UnaryOperator, Value as SqlValue,
 };
 
 /// Errors produced while binding (or parsing) SQL.
@@ -227,7 +227,7 @@ fn bind_delete(del: &sqlparser::ast::Delete, catalog: &Catalog) -> BindResult<Pl
         .get(&table)
         .ok_or_else(|| SqlError::UnknownTable(table.clone()))?;
     let filter = match &del.selection {
-        Some(e) => Some(bind_expr(e, schema)?),
+        Some(e) => Some(bind_expr(e, &single_resolver(schema, &table))?),
         None => None,
     };
     Ok(Plan::Delete { table, filter })
@@ -260,11 +260,11 @@ fn bind_update(
             }
         };
         let col = resolve_column(schema, &col_name)?;
-        let value = bind_expr(&a.value, schema)?;
+        let value = bind_expr(&a.value, &single_resolver(schema, &table))?;
         binds.push((col, value));
     }
     let filter = match selection {
-        Some(e) => Some(bind_expr(e, schema)?),
+        Some(e) => Some(bind_expr(e, &single_resolver(schema, &table))?),
         None => None,
     };
     Ok(Plan::Update {
@@ -272,6 +272,205 @@ fn bind_update(
         assignments: binds,
         filter,
     })
+}
+
+fn relation_name(twj: &TableWithJoins) -> BindResult<String> {
+    match &twj.relation {
+        TableFactor::Table { name, .. } => Ok(name_of(name)),
+        other => Err(SqlError::Unsupported(format!("unsupported table: {other}"))),
+    }
+}
+
+/// Detect a two-table inner join and return `(left, right, ON-predicate)`.
+/// Supports `FROM a JOIN b ON ...`, `FROM a CROSS JOIN b`, and `FROM a, b`.
+fn join_shape(select: &Select) -> BindResult<Option<(String, String, Option<SqlExpr>)>> {
+    match select.from.len() {
+        1 => {
+            let twj = &select.from[0];
+            match twj.joins.len() {
+                0 => Ok(None),
+                1 => {
+                    let j = &twj.joins[0];
+                    let on = match &j.join_operator {
+                        JoinOperator::Inner(JoinConstraint::On(e)) => Some(e.clone()),
+                        JoinOperator::Inner(JoinConstraint::None) | JoinOperator::CrossJoin => None,
+                        _ => {
+                            return Err(SqlError::Unsupported(
+                                "only INNER JOIN ... ON (or CROSS JOIN) is supported".into(),
+                            ))
+                        }
+                    };
+                    let left = relation_name(twj)?;
+                    let right = match &j.relation {
+                        TableFactor::Table { name, .. } => name_of(name),
+                        other => {
+                            return Err(SqlError::Unsupported(format!(
+                                "unsupported joined table: {other}"
+                            )))
+                        }
+                    };
+                    Ok(Some((left, right, on)))
+                }
+                _ => Err(SqlError::Unsupported(
+                    "only two-table joins are supported".into(),
+                )),
+            }
+        }
+        2 => {
+            if !select.from[0].joins.is_empty() || !select.from[1].joins.is_empty() {
+                return Err(SqlError::Unsupported(
+                    "only two-table joins are supported".into(),
+                ));
+            }
+            Ok(Some((
+                relation_name(&select.from[0])?,
+                relation_name(&select.from[1])?,
+                None,
+            )))
+        }
+        _ => Err(SqlError::Unsupported(
+            "only one- or two-table FROM is supported".into(),
+        )),
+    }
+}
+
+/// Resolves columns across the joined tables, into the combined (left ++ right)
+/// row index space.
+fn join_resolver<'a>(
+    rels: &'a [(String, &'a [Column])],
+) -> impl Fn(Option<&str>, &str) -> BindResult<usize> + 'a {
+    move |qual, name| {
+        let mut found = None;
+        let mut base = 0;
+        for (rname, cols) in rels {
+            let table_matches = qual.is_none_or(|q| q.eq_ignore_ascii_case(rname));
+            if table_matches {
+                if let Some(idx) = cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)) {
+                    let combined = base + idx;
+                    if qual.is_some() {
+                        return Ok(combined);
+                    }
+                    if found.is_some() {
+                        return Err(SqlError::Unsupported(format!("ambiguous column '{name}'")));
+                    }
+                    found = Some(combined);
+                }
+            }
+            base += cols.len();
+        }
+        found.ok_or_else(|| SqlError::UnknownColumn(name.to_string()))
+    }
+}
+
+fn bind_join(
+    select: &Select,
+    left: String,
+    right: String,
+    on: Option<SqlExpr>,
+    catalog: &Catalog,
+) -> BindResult<Plan> {
+    if is_aggregate_query(select) {
+        return Err(SqlError::Unsupported(
+            "aggregates over joins are not supported yet".into(),
+        ));
+    }
+    let lschema = catalog
+        .get(&left)
+        .ok_or_else(|| SqlError::UnknownTable(left.clone()))?;
+    let rschema = catalog
+        .get(&right)
+        .ok_or_else(|| SqlError::UnknownTable(right.clone()))?;
+    let nl = lschema.columns.len();
+    let rels: Vec<(String, &[Column])> = vec![
+        (left.clone(), lschema.columns.as_slice()),
+        (right.clone(), rschema.columns.as_slice()),
+    ];
+    let resolve = join_resolver(&rels);
+
+    let mut projection = Vec::new();
+    let mut output_names = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::Wildcard(_) => {
+                for (i, c) in lschema.columns.iter().enumerate() {
+                    projection.push(i);
+                    output_names.push(c.name.clone());
+                }
+                for (i, c) in rschema.columns.iter().enumerate() {
+                    projection.push(nl + i);
+                    output_names.push(c.name.clone());
+                }
+            }
+            SelectItem::UnnamedExpr(e) => {
+                projection.push(resolve_ref(e, &resolve)?);
+                output_names.push(column_label(e));
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                projection.push(resolve_ref(expr, &resolve)?);
+                output_names.push(alias.value.clone());
+            }
+            other => {
+                return Err(SqlError::Unsupported(format!(
+                    "only column references or * are supported in a join SELECT list: {other}"
+                )))
+            }
+        }
+    }
+
+    // filter = ON AND WHERE (whichever are present)
+    let mut conds = Vec::new();
+    if let Some(e) = &on {
+        conds.push(bind_expr(e, &resolve)?);
+    }
+    if let Some(e) = &select.selection {
+        conds.push(bind_expr(e, &resolve)?);
+    }
+    let filter = match conds.len() {
+        0 => None,
+        1 => Some(conds.pop().unwrap()),
+        _ => {
+            let right_c = conds.pop().unwrap();
+            let left_c = conds.pop().unwrap();
+            Some(Expr::Binary {
+                op: BinOp::And,
+                left: Box::new(left_c),
+                right: Box::new(right_c),
+            })
+        }
+    };
+
+    Ok(Plan::Join {
+        left_table: left,
+        right_table: right,
+        left_cols: nl,
+        projection,
+        output_names,
+        filter,
+    })
+}
+
+/// Resolve a select-list column reference (qualified or not) to a combined index.
+fn resolve_ref(e: &SqlExpr, resolve: &Resolver) -> BindResult<usize> {
+    match e {
+        SqlExpr::Identifier(id) => resolve(None, &id.value),
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            resolve(Some(&parts[0].value), &parts[1].value)
+        }
+        other => Err(SqlError::Unsupported(format!(
+            "only column references are supported here: {other}"
+        ))),
+    }
+}
+
+/// The output header for a column reference (its bare column name).
+fn column_label(e: &SqlExpr) -> String {
+    match e {
+        SqlExpr::Identifier(id) => id.value.clone(),
+        SqlExpr::CompoundIdentifier(parts) => {
+            parts.last().map(|i| i.value.clone()).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
 }
 
 fn bind_select(q: &Query, catalog: &Catalog) -> BindResult<Plan> {
@@ -291,9 +490,15 @@ fn bind_select(q: &Query, catalog: &Catalog) -> BindResult<Plan> {
     if select.distinct.is_some() {
         return Err(SqlError::Unsupported("DISTINCT not supported yet".into()));
     }
-    if select.from.len() != 1 || !select.from[0].joins.is_empty() {
+
+    // Two-table inner join (explicit `JOIN ... ON`, or comma `FROM a, b`).
+    if let Some((left, right, on)) = join_shape(select)? {
+        return bind_join(select, left, right, on, catalog);
+    }
+
+    if select.from.len() != 1 {
         return Err(SqlError::Unsupported(
-            "SELECT must read exactly one table (no joins yet)".into(),
+            "SELECT must read one table (or two with a join)".into(),
         ));
     }
     let table = match &select.from[0].relation {
@@ -340,7 +545,7 @@ fn bind_select(q: &Query, catalog: &Catalog) -> BindResult<Plan> {
     }
 
     let filter = match &select.selection {
-        Some(e) => Some(bind_expr(e, schema)?),
+        Some(e) => Some(bind_expr(e, &single_resolver(schema, &table))?),
         None => None,
     };
 
@@ -418,7 +623,7 @@ fn bind_aggregate(select: &Select, table: String, schema: &TableSchema) -> BindR
     };
 
     let filter = match &select.selection {
-        Some(e) => Some(bind_expr(e, schema)?),
+        Some(e) => Some(bind_expr(e, &single_resolver(schema, &table))?),
         None => None,
     };
 
@@ -521,22 +726,47 @@ fn resolve_column(schema: &TableSchema, name: &str) -> BindResult<usize> {
         .ok_or_else(|| SqlError::UnknownColumn(name.to_string()))
 }
 
-fn bind_expr(e: &SqlExpr, schema: &TableSchema) -> BindResult<Expr> {
+/// A column resolver: maps an optional table qualifier + column name to a row
+/// index. For a single table the index is into that table; for a join it is into
+/// the concatenated (left ++ right) row.
+type Resolver<'a> = dyn Fn(Option<&str>, &str) -> BindResult<usize> + 'a;
+
+/// Build a resolver for a single table (a qualifier, if present, must match).
+fn single_resolver<'a>(
+    schema: &'a TableSchema,
+    table: &'a str,
+) -> impl Fn(Option<&str>, &str) -> BindResult<usize> + 'a {
+    move |qual, name| {
+        if let Some(q) = qual {
+            if !q.eq_ignore_ascii_case(table) {
+                return Err(SqlError::UnknownColumn(format!("{q}.{name}")));
+            }
+        }
+        resolve_column(schema, name)
+    }
+}
+
+fn bind_expr(e: &SqlExpr, resolve: &Resolver) -> BindResult<Expr> {
     match e {
-        SqlExpr::Identifier(id) => Ok(Expr::Column(resolve_column(schema, &id.value)?)),
+        SqlExpr::Identifier(id) => Ok(Expr::Column(resolve(None, &id.value)?)),
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => Ok(Expr::Column(resolve(
+            Some(&parts[0].value),
+            &parts[1].value,
+        )?)),
         SqlExpr::Value(v) => Ok(Expr::Literal(value_from_sql(v)?)),
-        SqlExpr::Nested(inner) => bind_expr(inner, schema),
+        SqlExpr::Nested(inner) => bind_expr(inner, resolve),
         SqlExpr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
-        } => match bind_expr(expr, schema)? {
+        } => match bind_expr(expr, resolve)? {
             Expr::Literal(Value::Int(i)) => Ok(Expr::Literal(Value::Int(-i))),
-            _ => Err(SqlError::Unsupported("unary minus on non-integer".into())),
+            Expr::Literal(Value::Float(f)) => Ok(Expr::Literal(Value::Float(-f))),
+            _ => Err(SqlError::Unsupported("unary minus on non-number".into())),
         },
         SqlExpr::BinaryOp { left, op, right } => Ok(Expr::Binary {
             op: map_binop(op)?,
-            left: Box::new(bind_expr(left, schema)?),
-            right: Box::new(bind_expr(right, schema)?),
+            left: Box::new(bind_expr(left, resolve)?),
+            right: Box::new(bind_expr(right, resolve)?),
         }),
         other => Err(SqlError::Unsupported(format!("expression: {other}"))),
     }

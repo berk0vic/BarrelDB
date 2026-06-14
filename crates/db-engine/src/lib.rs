@@ -405,6 +405,15 @@ impl Database {
                 filter,
             } => self.run_aggregate(table, group_by, items, output_names, filter),
 
+            Plan::Join {
+                left_table,
+                right_table,
+                projection,
+                output_names,
+                filter,
+                ..
+            } => self.run_join(left_table, right_table, projection, output_names, filter),
+
             Plan::Delete { table, filter } => self.run_delete(table, filter, txn),
 
             Plan::Update {
@@ -599,6 +608,57 @@ impl Database {
             self.catalog = new_cat;
         }
         Ok(Outcome::Update { count })
+    }
+
+    fn run_join(
+        &mut self,
+        left_table: String,
+        right_table: String,
+        projection: Vec<usize>,
+        output_names: Vec<String>,
+        filter: Option<Expr>,
+    ) -> Result<Outcome, EngineError> {
+        let ((ltypes, lfirst), (rtypes, rfirst)) = {
+            let l = self
+                .catalog
+                .get(&left_table)
+                .ok_or_else(|| EngineError::UnknownTable(left_table.clone()))?;
+            let r = self
+                .catalog
+                .get(&right_table)
+                .ok_or_else(|| EngineError::UnknownTable(right_table.clone()))?;
+            (
+                (l.column_types(), l.first_page),
+                (r.column_types(), r.first_page),
+            )
+        };
+
+        // Materialize both sides, then nested-loop join. (No optimizer yet.)
+        let mut left_rows = Vec::new();
+        for (_rid, bytes) in heap::scan(&mut self.store, lfirst)? {
+            left_rows.push(decode_row(&bytes, &ltypes)?);
+        }
+        let mut right_rows = Vec::new();
+        for (_rid, bytes) in heap::scan(&mut self.store, rfirst)? {
+            right_rows.push(decode_row(&bytes, &rtypes)?);
+        }
+
+        let mut rows = Vec::new();
+        for l in &left_rows {
+            for r in &right_rows {
+                let combined: Vec<Value> = l.iter().chain(r.iter()).cloned().collect();
+                if filter
+                    .as_ref()
+                    .is_none_or(|e| eval::eval(e, &combined).is_truthy())
+                {
+                    rows.push(projection.iter().map(|&i| combined[i].clone()).collect());
+                }
+            }
+        }
+        Ok(Outcome::Select {
+            columns: output_names,
+            rows,
+        })
     }
 
     fn run_aggregate(
