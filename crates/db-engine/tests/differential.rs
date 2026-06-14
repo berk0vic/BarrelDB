@@ -157,6 +157,25 @@ fn negative_numbers_and_boundaries() {
 }
 
 #[test]
+fn aggregates_match_oracle() {
+    run_case(
+        "CREATE TABLE sales (region TEXT, amount INT)",
+        &["INSERT INTO sales VALUES ('e',10),('e',20),('w',5),('w',15),('n',100)"],
+        &[
+            "SELECT COUNT(*) FROM sales",
+            "SELECT SUM(amount) FROM sales",
+            "SELECT MIN(amount), MAX(amount) FROM sales",
+            "SELECT region, COUNT(*) FROM sales GROUP BY region",
+            "SELECT region, SUM(amount) FROM sales GROUP BY region",
+            "SELECT region, MIN(amount), MAX(amount), COUNT(*) FROM sales GROUP BY region",
+            "SELECT COUNT(*) FROM sales WHERE amount > 10",
+            "SELECT COUNT(*) FROM sales WHERE amount > 1000",
+            "SELECT region, COUNT(*) FROM sales WHERE amount > 1000 GROUP BY region",
+        ],
+    );
+}
+
+#[test]
 fn order_by_and_limit_match_oracle() {
     // ORDER BY results are compared *in order* (not sorted), so this validates
     // BarrelDB's sort against SQLite's. Sort keys are distinct to avoid tie

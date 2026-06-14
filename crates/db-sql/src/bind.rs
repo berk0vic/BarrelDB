@@ -7,12 +7,13 @@
 //! `AND`/`OR` operators over column references and literals.
 
 use crate::catalog::{Catalog, Column, TableSchema};
-use crate::plan::{BinOp, Expr, Plan};
+use crate::plan::{AggFunc, AggSpec, BinOp, Expr, OutputItem, Plan};
 use crate::value::{DataType, Value};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, DataType as SqlDataType, Expr as SqlExpr,
-    FromTable, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
-    UnaryOperator, Value as SqlValue,
+    FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, ObjectName,
+    Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UnaryOperator,
+    Value as SqlValue,
 };
 
 /// Errors produced while binding (or parsing) SQL.
@@ -299,6 +300,10 @@ fn bind_select(q: &Query, catalog: &Catalog) -> BindResult<Plan> {
         .get(&table)
         .ok_or_else(|| SqlError::UnknownTable(table.clone()))?;
 
+    if is_aggregate_query(select) {
+        return bind_aggregate(select, table, schema);
+    }
+
     let mut projection = Vec::new();
     let mut output_names = Vec::new();
     for item in &select.projection {
@@ -371,6 +376,143 @@ fn bind_select(q: &Query, catalog: &Catalog) -> BindResult<Plan> {
         order_by,
         limit,
     })
+}
+
+/// A query is an aggregate query if it has a `GROUP BY` or any aggregate function
+/// in its select list.
+fn is_aggregate_query(select: &Select) -> bool {
+    let has_group = matches!(&select.group_by, GroupByExpr::Expressions(e, _) if !e.is_empty());
+    let has_func = select.projection.iter().any(|it| {
+        matches!(
+            it,
+            SelectItem::UnnamedExpr(SqlExpr::Function(_))
+                | SelectItem::ExprWithAlias {
+                    expr: SqlExpr::Function(_),
+                    ..
+                }
+        )
+    });
+    has_group || has_func
+}
+
+fn bind_aggregate(select: &Select, table: String, schema: &TableSchema) -> BindResult<Plan> {
+    let group_by: Vec<usize> = match &select.group_by {
+        GroupByExpr::Expressions(exprs, _) => exprs
+            .iter()
+            .map(|e| match e {
+                SqlExpr::Identifier(id) => resolve_column(schema, &id.value),
+                other => Err(SqlError::Unsupported(format!(
+                    "GROUP BY must be a column: {other}"
+                ))),
+            })
+            .collect::<BindResult<_>>()?,
+        other => {
+            return Err(SqlError::Unsupported(format!(
+                "unsupported GROUP BY: {other}"
+            )))
+        }
+    };
+
+    let filter = match &select.selection {
+        Some(e) => Some(bind_expr(e, schema)?),
+        None => None,
+    };
+
+    let mut items = Vec::new();
+    let mut output_names = Vec::new();
+    for it in &select.projection {
+        let (expr, alias) = match it {
+            SelectItem::UnnamedExpr(e) => (e, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+            other => {
+                return Err(SqlError::Unsupported(format!(
+                    "unsupported aggregate select item: {other}"
+                )))
+            }
+        };
+        match expr {
+            SqlExpr::Function(f) => {
+                let (spec, default_name) = parse_aggregate(f, schema)?;
+                items.push(OutputItem::Agg(spec));
+                output_names.push(alias.unwrap_or(default_name));
+            }
+            SqlExpr::Identifier(id) => {
+                let idx = resolve_column(schema, &id.value)?;
+                if !group_by.contains(&idx) {
+                    return Err(SqlError::Unsupported(format!(
+                        "column '{}' must appear in GROUP BY or an aggregate",
+                        id.value
+                    )));
+                }
+                items.push(OutputItem::Column(idx));
+                output_names.push(alias.unwrap_or_else(|| id.value.clone()));
+            }
+            other => {
+                return Err(SqlError::Unsupported(format!(
+                    "unsupported aggregate select item: {other}"
+                )))
+            }
+        }
+    }
+
+    Ok(Plan::Aggregate {
+        table,
+        group_by,
+        items,
+        output_names,
+        filter,
+    })
+}
+
+/// Parse an aggregate function call into an [`AggSpec`] and a default output name.
+fn parse_aggregate(f: &Function, schema: &TableSchema) -> BindResult<(AggSpec, String)> {
+    let fname = name_of(&f.name).to_uppercase();
+    let func = match fname.as_str() {
+        "COUNT" => AggFunc::Count,
+        "SUM" => AggFunc::Sum,
+        "MIN" => AggFunc::Min,
+        "MAX" => AggFunc::Max,
+        "AVG" => {
+            return Err(SqlError::Unsupported(
+                "AVG is not supported yet (no float type)".into(),
+            ))
+        }
+        other => return Err(SqlError::Unsupported(format!("aggregate function {other}"))),
+    };
+    let args = match &f.args {
+        FunctionArguments::List(l) => &l.args,
+        _ => {
+            return Err(SqlError::Unsupported(
+                "aggregate requires an argument".into(),
+            ))
+        }
+    };
+    if args.len() != 1 {
+        return Err(SqlError::Unsupported(
+            "aggregate takes exactly one argument".into(),
+        ));
+    }
+    let column = match &args[0] {
+        FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => None,
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr::Identifier(id))) => {
+            Some(resolve_column(schema, &id.value)?)
+        }
+        other => {
+            return Err(SqlError::Unsupported(format!(
+                "aggregate argument must be a column or *: {other}"
+            )))
+        }
+    };
+    if column.is_none() && func != AggFunc::Count {
+        return Err(SqlError::Unsupported(
+            "only COUNT(*) may use a wildcard argument".into(),
+        ));
+    }
+    let arg_name = match column {
+        Some(i) => schema.columns[i].name.clone(),
+        None => "*".to_string(),
+    };
+    Ok((AggSpec { func, column }, format!("{fname}({arg_name})")))
 }
 
 fn resolve_column(schema: &TableSchema, name: &str) -> BindResult<usize> {

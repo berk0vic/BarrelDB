@@ -18,8 +18,10 @@ mod eval;
 use db_core::recovery::RecoverableStore;
 use db_core::{btree, heap, DbError, RecordId};
 use db_sql::{
-    bind, decode_row, encode_row, parse, Catalog, Expr, IndexSchema, Plan, TableSchema, Value,
+    bind, decode_row, encode_row, parse, AggFunc, AggSpec, Catalog, Expr, IndexSchema, OutputItem,
+    Plan, TableSchema, Value,
 };
+use std::collections::HashMap;
 use std::path::Path;
 
 // Re-export the value type so embedders depend only on `db-engine`.
@@ -50,6 +52,86 @@ fn index_equality(expr: &Expr) -> Option<(usize, i64)> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Accumulator for one aggregate over a group.
+struct AggAccum {
+    count: u64,
+    sum: i64,
+    sum_any: bool,
+    min: Option<Value>,
+    max: Option<Value>,
+}
+
+impl AggAccum {
+    fn new() -> Self {
+        AggAccum {
+            count: 0,
+            sum: 0,
+            sum_any: false,
+            min: None,
+            max: None,
+        }
+    }
+
+    fn update(&mut self, spec: &AggSpec, row: &[Value]) {
+        match spec.func {
+            AggFunc::Count => match spec.column {
+                Some(c) if matches!(row[c], Value::Null) => {} // COUNT(col) skips NULLs
+                _ => self.count += 1,
+            },
+            AggFunc::Sum => {
+                if let Some(c) = spec.column {
+                    if let Value::Int(v) = &row[c] {
+                        self.sum += *v;
+                        self.sum_any = true;
+                    }
+                }
+            }
+            AggFunc::Min => {
+                if let Some(c) = spec.column {
+                    self.fold(&row[c], true);
+                }
+            }
+            AggFunc::Max => {
+                if let Some(c) = spec.column {
+                    self.fold(&row[c], false);
+                }
+            }
+        }
+    }
+
+    fn fold(&mut self, v: &Value, is_min: bool) {
+        if matches!(v, Value::Null) {
+            return;
+        }
+        let slot = if is_min { &mut self.min } else { &mut self.max };
+        let want = if is_min {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        };
+        match slot {
+            None => *slot = Some(v.clone()),
+            Some(cur) if eval::order_cmp(v, cur) == want => *slot = Some(v.clone()),
+            _ => {}
+        }
+    }
+
+    fn finish(&self, spec: &AggSpec) -> Value {
+        match spec.func {
+            AggFunc::Count => Value::Int(self.count as i64),
+            AggFunc::Sum => {
+                if self.sum_any {
+                    Value::Int(self.sum)
+                } else {
+                    Value::Null
+                }
+            }
+            AggFunc::Min => self.min.clone().unwrap_or(Value::Null),
+            AggFunc::Max => self.max.clone().unwrap_or(Value::Null),
+        }
     }
 }
 
@@ -293,6 +375,14 @@ impl Database {
 
             Plan::Insert { table, rows } => self.run_insert(table, rows, txn),
 
+            Plan::Aggregate {
+                table,
+                group_by,
+                items,
+                output_names,
+                filter,
+            } => self.run_aggregate(table, group_by, items, output_names, filter),
+
             Plan::Delete { table, filter } => self.run_delete(table, filter, txn),
 
             Plan::Update {
@@ -487,6 +577,76 @@ impl Database {
             self.catalog = new_cat;
         }
         Ok(Outcome::Update { count })
+    }
+
+    fn run_aggregate(
+        &mut self,
+        table: String,
+        group_by: Vec<usize>,
+        items: Vec<OutputItem>,
+        output_names: Vec<String>,
+        filter: Option<Expr>,
+    ) -> Result<Outcome, EngineError> {
+        let (types, first) = {
+            let schema = self
+                .catalog
+                .get(&table)
+                .ok_or_else(|| EngineError::UnknownTable(table.clone()))?;
+            (schema.column_types(), schema.first_page)
+        };
+
+        // group key (encoded group-column values) -> (group values, accumulators)
+        let mut groups: HashMap<Vec<u8>, (Vec<Value>, Vec<AggAccum>)> = HashMap::new();
+        // With no GROUP BY there is always exactly one (possibly empty) group.
+        if group_by.is_empty() {
+            groups.insert(
+                Vec::new(),
+                (Vec::new(), items.iter().map(|_| AggAccum::new()).collect()),
+            );
+        }
+
+        for (_rid, bytes) in heap::scan(&mut self.store, first)? {
+            let row = decode_row(&bytes, &types)?;
+            if !filter
+                .as_ref()
+                .is_none_or(|e| eval::eval(e, &row).is_truthy())
+            {
+                continue;
+            }
+            let group_values: Vec<Value> = group_by.iter().map(|&c| row[c].clone()).collect();
+            let key = encode_row(&group_values);
+            let entry = groups.entry(key).or_insert_with(|| {
+                (
+                    group_values.clone(),
+                    items.iter().map(|_| AggAccum::new()).collect(),
+                )
+            });
+            for (i, item) in items.iter().enumerate() {
+                if let OutputItem::Agg(spec) = item {
+                    entry.1[i].update(spec, &row);
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity(groups.len());
+        for (_key, (group_values, accums)) in groups {
+            let row = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| match item {
+                    OutputItem::Column(idx) => {
+                        let pos = group_by.iter().position(|c| c == idx).unwrap();
+                        group_values[pos].clone()
+                    }
+                    OutputItem::Agg(spec) => accums[i].finish(spec),
+                })
+                .collect();
+            rows.push(row);
+        }
+        Ok(Outcome::Select {
+            columns: output_names,
+            rows,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

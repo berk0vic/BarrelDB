@@ -35,6 +35,32 @@ pub enum Expr {
     },
 }
 
+/// An aggregate function (no `AVG` yet — it would need a float type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFunc {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+/// One aggregate to compute: the function and its argument column (`None` for
+/// `COUNT(*)`).
+#[derive(Debug, Clone)]
+pub struct AggSpec {
+    pub func: AggFunc,
+    pub column: Option<usize>,
+}
+
+/// One item in an aggregate query's output list.
+#[derive(Debug, Clone)]
+pub enum OutputItem {
+    /// A grouping column, by table-column index.
+    Column(usize),
+    /// An aggregate expression.
+    Agg(AggSpec),
+}
+
 /// A bound statement ready for execution.
 #[derive(Debug, Clone)]
 pub enum Plan {
@@ -66,6 +92,16 @@ pub enum Plan {
         order_by: Vec<(usize, bool)>,
         /// Optional `LIMIT` (max rows to return).
         limit: Option<usize>,
+    },
+    /// `SELECT <group cols + aggregates> FROM table [WHERE f] [GROUP BY cols]`.
+    Aggregate {
+        table: String,
+        /// Grouping columns (empty = a single group over the whole table).
+        group_by: Vec<usize>,
+        /// Output items in select-list order (group columns and aggregates).
+        items: Vec<OutputItem>,
+        output_names: Vec<String>,
+        filter: Option<Expr>,
     },
     /// `DELETE FROM table [WHERE filter]`.
     Delete { table: String, filter: Option<Expr> },
