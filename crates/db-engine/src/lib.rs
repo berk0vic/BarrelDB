@@ -22,6 +22,9 @@ use db_sql::{
 };
 use std::path::Path;
 
+// Re-export the value type so embedders depend only on `db-engine`.
+pub use db_sql::Value as SqlValue;
+
 /// Pack a record location into the `u64` value stored in a B+tree index.
 fn pack_rid(rid: RecordId) -> u64 {
     (rid.page << 16) | rid.slot as u64
