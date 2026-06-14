@@ -16,7 +16,9 @@ pub mod value;
 
 pub use bind::{bind, bind_sql, SqlError};
 pub use catalog::{Catalog, Column, IndexSchema, TableSchema};
-pub use plan::{AggFunc, AggSpec, BinOp, Expr, OutputItem, Plan};
+pub use plan::{
+    AggFunc, AggSpec, BinOp, Expr, JoinKind, JoinSource, JoinStep, JoinTable, OutputItem, Plan,
+};
 pub use value::{decode_row, encode_row, CodecError, DataType, Value};
 
 use sqlparser::dialect::GenericDialect;

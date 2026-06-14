@@ -62,6 +62,48 @@ pub enum OutputItem {
     Agg(AggSpec),
 }
 
+/// How two relations are combined in a join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    /// Only rows that match the `ON` predicate (a `CROSS JOIN` is `Inner` with no `ON`).
+    Inner,
+    /// All left rows; unmatched right side is `NULL`-padded.
+    Left,
+    /// All right rows; unmatched left side is `NULL`-padded.
+    Right,
+    /// All rows from both sides; unmatched cells are `NULL`-padded.
+    Full,
+}
+
+/// One relation in a join's `FROM` list.
+#[derive(Debug, Clone)]
+pub struct JoinTable {
+    /// The catalog table name to scan.
+    pub name: String,
+    /// Number of columns this table contributes to the combined row.
+    pub width: usize,
+}
+
+/// One join after the first table: how to attach the next [`JoinTable`].
+#[derive(Debug, Clone)]
+pub struct JoinStep {
+    pub kind: JoinKind,
+    /// `ON` predicate, resolved against the combined `(left-so-far ++ this table)`
+    /// row. `None` for a cross/comma join. Kept separate from the query's `WHERE`
+    /// so outer joins null-pad correctly.
+    pub on: Option<Expr>,
+}
+
+/// A multi-way join `FROM` source. `tables[0]` is the leftmost relation; each
+/// `steps[i]` joins `tables[i + 1]` onto the rows built so far, so
+/// `steps.len() == tables.len() - 1`. Column references everywhere downstream
+/// index into the concatenated `(tables[0] ++ tables[1] ++ ...)` row.
+#[derive(Debug, Clone)]
+pub struct JoinSource {
+    pub tables: Vec<JoinTable>,
+    pub steps: Vec<JoinStep>,
+}
+
 /// A bound statement ready for execution.
 #[derive(Debug, Clone)]
 pub enum Plan {
@@ -79,7 +121,7 @@ pub enum Plan {
         table: String,
         rows: Vec<Vec<Value>>,
     },
-    /// `SELECT projection FROM table [WHERE filter] [ORDER BY ...] [LIMIT n]`.
+    /// `SELECT [DISTINCT] projection FROM table [WHERE filter] [ORDER BY ...] [LIMIT n]`.
     Select {
         table: String,
         /// Indices of the columns to output.
@@ -93,8 +135,10 @@ pub enum Plan {
         order_by: Vec<(usize, bool)>,
         /// Optional `LIMIT` (max rows to return).
         limit: Option<usize>,
+        /// `SELECT DISTINCT` — deduplicate output rows.
+        distinct: bool,
     },
-    /// `SELECT <group cols + aggregates> FROM table [WHERE f] [GROUP BY cols]`.
+    /// `SELECT [DISTINCT] <group cols + aggregates> FROM table [WHERE f] [GROUP BY cols]`.
     Aggregate {
         table: String,
         /// Grouping columns (empty = a single group over the whole table).
@@ -103,19 +147,36 @@ pub enum Plan {
         items: Vec<OutputItem>,
         output_names: Vec<String>,
         filter: Option<Expr>,
+        distinct: bool,
     },
-    /// Two-table inner join. The executor concatenates each matching left+right
-    /// row and applies `filter` (the merged `ON` + `WHERE`) over the combined row.
+    /// `SELECT [DISTINCT] projection FROM <join> [WHERE filter] [ORDER BY ...] [LIMIT n]`.
+    /// The executor materializes the join (applying each step's `ON`), then applies
+    /// `filter` (the `WHERE`) over the combined row.
     Join {
-        left_table: String,
-        right_table: String,
-        /// Number of columns in the left table (where the right's columns begin).
-        left_cols: usize,
-        /// Output column indices into the combined (left ++ right) row.
+        source: JoinSource,
+        /// Output column indices into the combined row.
         projection: Vec<usize>,
         output_names: Vec<String>,
         filter: Option<Expr>,
+        /// `ORDER BY` keys as `(combined_column_index, ascending)`.
+        order_by: Vec<(usize, bool)>,
+        limit: Option<usize>,
+        distinct: bool,
     },
+    /// `SELECT <group cols + aggregates> FROM <join> [WHERE f] [GROUP BY cols]` —
+    /// aggregation over a materialized join.
+    JoinAggregate {
+        source: JoinSource,
+        group_by: Vec<usize>,
+        items: Vec<OutputItem>,
+        output_names: Vec<String>,
+        filter: Option<Expr>,
+        distinct: bool,
+    },
+    /// `SHOW TABLES` — list the names of all user tables.
+    ShowTables,
+    /// `SHOW COLUMNS FROM table` / `DESCRIBE table` — list a table's columns and types.
+    ShowColumns { table: String },
     /// `DELETE FROM table [WHERE filter]`.
     Delete { table: String, filter: Option<Expr> },
     /// `UPDATE table SET col = expr, ... [WHERE filter]`.

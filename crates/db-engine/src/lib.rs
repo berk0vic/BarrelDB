@@ -18,10 +18,10 @@ mod eval;
 use db_core::recovery::RecoverableStore;
 use db_core::{btree, heap, DbError, RecordId};
 use db_sql::{
-    bind, decode_row, encode_row, parse, AggFunc, AggSpec, Catalog, Expr, IndexSchema, OutputItem,
-    Plan, TableSchema, Value,
+    bind, decode_row, encode_row, parse, AggFunc, AggSpec, Catalog, Expr, IndexSchema, JoinKind,
+    JoinSource, OutputItem, Plan, TableSchema, Value,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 // Re-export the value type so embedders depend only on `db-engine`.
@@ -403,16 +403,39 @@ impl Database {
                 items,
                 output_names,
                 filter,
-            } => self.run_aggregate(table, group_by, items, output_names, filter),
+                distinct,
+            } => self.run_aggregate(table, group_by, items, output_names, filter, distinct),
 
             Plan::Join {
-                left_table,
-                right_table,
+                source,
                 projection,
                 output_names,
                 filter,
-                ..
-            } => self.run_join(left_table, right_table, projection, output_names, filter),
+                order_by,
+                limit,
+                distinct,
+            } => self.run_join(
+                source,
+                projection,
+                output_names,
+                filter,
+                order_by,
+                limit,
+                distinct,
+            ),
+
+            Plan::JoinAggregate {
+                source,
+                group_by,
+                items,
+                output_names,
+                filter,
+                distinct,
+            } => self.run_join_aggregate(source, group_by, items, output_names, filter, distinct),
+
+            Plan::ShowTables => Ok(self.run_show_tables()),
+
+            Plan::ShowColumns { table } => self.run_show_columns(table),
 
             Plan::Delete { table, filter } => self.run_delete(table, filter, txn),
 
@@ -429,12 +452,40 @@ impl Database {
                 filter,
                 order_by,
                 limit,
-            } => self.run_select(table, projection, output_names, filter, order_by, limit),
+                distinct,
+            } => self.run_select(table, projection, output_names, filter, order_by, limit, distinct),
 
             Plan::Begin | Plan::Commit | Plan::Rollback => {
                 unreachable!("transaction-control plans are handled in execute()")
             }
         }
+    }
+
+    /// `SHOW TABLES` — one row per user table, sorted by name.
+    fn run_show_tables(&self) -> Outcome {
+        let mut names: Vec<String> = self.catalog.tables.iter().map(|t| t.name.clone()).collect();
+        names.sort();
+        Outcome::Select {
+            columns: vec!["table".to_string()],
+            rows: names.into_iter().map(|n| vec![Value::Text(n)]).collect(),
+        }
+    }
+
+    /// `SHOW COLUMNS FROM t` / `DESCRIBE t` — one row per column: `(column, type)`.
+    fn run_show_columns(&self, table: String) -> Result<Outcome, EngineError> {
+        let schema = self
+            .catalog
+            .get(&table)
+            .ok_or_else(|| EngineError::UnknownTable(table.clone()))?;
+        let rows = schema
+            .columns
+            .iter()
+            .map(|c| vec![Value::Text(c.name.clone()), Value::Text(c.ty.to_string())])
+            .collect();
+        Ok(Outcome::Select {
+            columns: vec!["column".to_string(), "type".to_string()],
+            rows,
+        })
     }
 
     fn run_create_index(
@@ -610,50 +661,123 @@ impl Database {
         Ok(Outcome::Update { count })
     }
 
+    /// Materialize a multi-way join into combined rows, applying each step's `ON`
+    /// predicate and null-padding for outer joins. Tables are scanned once into
+    /// memory and folded left-to-right with a nested-loop join. (No optimizer yet.)
+    fn materialize_join(&mut self, source: &JoinSource) -> Result<Vec<Vec<Value>>, EngineError> {
+        let mut table_rows: Vec<Vec<Vec<Value>>> = Vec::with_capacity(source.tables.len());
+        for t in &source.tables {
+            let (types, first) = {
+                let schema = self
+                    .catalog
+                    .get(&t.name)
+                    .ok_or_else(|| EngineError::UnknownTable(t.name.clone()))?;
+                (schema.column_types(), schema.first_page)
+            };
+            let mut rows = Vec::new();
+            for (_rid, bytes) in heap::scan(&mut self.store, first)? {
+                rows.push(decode_row(&bytes, &types)?);
+            }
+            table_rows.push(rows);
+        }
+
+        let mut acc: Vec<Vec<Value>> = table_rows[0].clone();
+        let mut acc_width = source.tables[0].width;
+        for (i, step) in source.steps.iter().enumerate() {
+            let right = &table_rows[i + 1];
+            let rwidth = source.tables[i + 1].width;
+            let mut next: Vec<Vec<Value>> = Vec::new();
+            let mut right_matched = vec![false; right.len()];
+
+            for l in &acc {
+                let mut matched = false;
+                for (ri, r) in right.iter().enumerate() {
+                    let mut combined = l.clone();
+                    combined.extend_from_slice(r);
+                    let ok = step
+                        .on
+                        .as_ref()
+                        .is_none_or(|e| eval::eval(e, &combined).is_truthy());
+                    if ok {
+                        next.push(combined);
+                        matched = true;
+                        right_matched[ri] = true;
+                    }
+                }
+                // Unmatched left row is kept (null-padded) for LEFT/FULL joins.
+                if !matched && matches!(step.kind, JoinKind::Left | JoinKind::Full) {
+                    let mut combined = l.clone();
+                    combined.resize(acc_width + rwidth, Value::Null);
+                    next.push(combined);
+                }
+            }
+            // Unmatched right rows are kept (null-padded) for RIGHT/FULL joins.
+            if matches!(step.kind, JoinKind::Right | JoinKind::Full) {
+                for (ri, r) in right.iter().enumerate() {
+                    if !right_matched[ri] {
+                        let mut combined = vec![Value::Null; acc_width];
+                        combined.extend_from_slice(r);
+                        next.push(combined);
+                    }
+                }
+            }
+            acc = next;
+            acc_width += rwidth;
+        }
+        Ok(acc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_join(
         &mut self,
-        left_table: String,
-        right_table: String,
+        source: JoinSource,
         projection: Vec<usize>,
         output_names: Vec<String>,
         filter: Option<Expr>,
+        order_by: Vec<(usize, bool)>,
+        limit: Option<usize>,
+        distinct: bool,
     ) -> Result<Outcome, EngineError> {
-        let ((ltypes, lfirst), (rtypes, rfirst)) = {
-            let l = self
-                .catalog
-                .get(&left_table)
-                .ok_or_else(|| EngineError::UnknownTable(left_table.clone()))?;
-            let r = self
-                .catalog
-                .get(&right_table)
-                .ok_or_else(|| EngineError::UnknownTable(right_table.clone()))?;
-            (
-                (l.column_types(), l.first_page),
-                (r.column_types(), r.first_page),
-            )
-        };
-
-        // Materialize both sides, then nested-loop join. (No optimizer yet.)
-        let mut left_rows = Vec::new();
-        for (_rid, bytes) in heap::scan(&mut self.store, lfirst)? {
-            left_rows.push(decode_row(&bytes, &ltypes)?);
+        let mut combined = self.materialize_join(&source)?;
+        if let Some(f) = &filter {
+            combined.retain(|row| eval::eval(f, row).is_truthy());
         }
-        let mut right_rows = Vec::new();
-        for (_rid, bytes) in heap::scan(&mut self.store, rfirst)? {
-            right_rows.push(decode_row(&bytes, &rtypes)?);
+        // ORDER BY over combined rows (may reference any joined column), then project.
+        if !order_by.is_empty() {
+            combined.sort_by(|a, b| sort_key(a, b, &order_by));
         }
+        let mut rows: Vec<Vec<Value>> = combined
+            .iter()
+            .map(|row| projection.iter().map(|&i| row[i].clone()).collect())
+            .collect();
+        if distinct {
+            dedup_rows(&mut rows);
+        }
+        if let Some(n) = limit {
+            rows.truncate(n);
+        }
+        Ok(Outcome::Select {
+            columns: output_names,
+            rows,
+        })
+    }
 
-        let mut rows = Vec::new();
-        for l in &left_rows {
-            for r in &right_rows {
-                let combined: Vec<Value> = l.iter().chain(r.iter()).cloned().collect();
-                if filter
-                    .as_ref()
-                    .is_none_or(|e| eval::eval(e, &combined).is_truthy())
-                {
-                    rows.push(projection.iter().map(|&i| combined[i].clone()).collect());
-                }
-            }
+    fn run_join_aggregate(
+        &mut self,
+        source: JoinSource,
+        group_by: Vec<usize>,
+        items: Vec<OutputItem>,
+        output_names: Vec<String>,
+        filter: Option<Expr>,
+        distinct: bool,
+    ) -> Result<Outcome, EngineError> {
+        let mut combined = self.materialize_join(&source)?;
+        if let Some(f) = &filter {
+            combined.retain(|row| eval::eval(f, row).is_truthy());
+        }
+        let mut rows = compute_aggregate(&combined, &group_by, &items);
+        if distinct {
+            dedup_rows(&mut rows);
         }
         Ok(Outcome::Select {
             columns: output_names,
@@ -668,6 +792,7 @@ impl Database {
         items: Vec<OutputItem>,
         output_names: Vec<String>,
         filter: Option<Expr>,
+        distinct: bool,
     ) -> Result<Outcome, EngineError> {
         let (types, first) = {
             let schema = self
@@ -677,53 +802,20 @@ impl Database {
             (schema.column_types(), schema.first_page)
         };
 
-        // group key (encoded group-column values) -> (group values, accumulators)
-        let mut groups: HashMap<Vec<u8>, (Vec<Value>, Vec<AggAccum>)> = HashMap::new();
-        // With no GROUP BY there is always exactly one (possibly empty) group.
-        if group_by.is_empty() {
-            groups.insert(
-                Vec::new(),
-                (Vec::new(), items.iter().map(|_| AggAccum::new()).collect()),
-            );
-        }
-
+        // Collect the WHERE-passing rows, then group/aggregate them.
+        let mut source_rows: Vec<Vec<Value>> = Vec::new();
         for (_rid, bytes) in heap::scan(&mut self.store, first)? {
             let row = decode_row(&bytes, &types)?;
-            if !filter
+            if filter
                 .as_ref()
                 .is_none_or(|e| eval::eval(e, &row).is_truthy())
             {
-                continue;
-            }
-            let group_values: Vec<Value> = group_by.iter().map(|&c| row[c].clone()).collect();
-            let key = encode_row(&group_values);
-            let entry = groups.entry(key).or_insert_with(|| {
-                (
-                    group_values.clone(),
-                    items.iter().map(|_| AggAccum::new()).collect(),
-                )
-            });
-            for (i, item) in items.iter().enumerate() {
-                if let OutputItem::Agg(spec) = item {
-                    entry.1[i].update(spec, &row);
-                }
+                source_rows.push(row);
             }
         }
-
-        let mut rows = Vec::with_capacity(groups.len());
-        for (_key, (group_values, accums)) in groups {
-            let row = items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| match item {
-                    OutputItem::Column(idx) => {
-                        let pos = group_by.iter().position(|c| c == idx).unwrap();
-                        group_values[pos].clone()
-                    }
-                    OutputItem::Agg(spec) => accums[i].finish(spec),
-                })
-                .collect();
-            rows.push(row);
+        let mut rows = compute_aggregate(&source_rows, &group_by, &items);
+        if distinct {
+            dedup_rows(&mut rows);
         }
         Ok(Outcome::Select {
             columns: output_names,
@@ -740,6 +832,7 @@ impl Database {
         filter: Option<Expr>,
         order_by: Vec<(usize, bool)>,
         limit: Option<usize>,
+        distinct: bool,
     ) -> Result<Outcome, EngineError> {
         let (types, first, indexes) = {
             let schema = self
@@ -784,32 +877,93 @@ impl Database {
             }
         }
 
-        // ORDER BY (stable, multi-key), then LIMIT.
+        // ORDER BY (stable, multi-key) over full rows, then project, DISTINCT, LIMIT.
         if !order_by.is_empty() {
-            matched.sort_by(|a, b| {
-                for &(col, asc) in &order_by {
-                    let ord = eval::order_cmp(&a[col], &b[col]);
-                    let ord = if asc { ord } else { ord.reverse() };
-                    if ord != std::cmp::Ordering::Equal {
-                        return ord;
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
+            matched.sort_by(|a, b| sort_key(a, b, &order_by));
         }
-        if let Some(n) = limit {
-            matched.truncate(n);
-        }
-
-        let rows = matched
+        let mut rows: Vec<Vec<Value>> = matched
             .iter()
             .map(|row| projection.iter().map(|&i| row[i].clone()).collect())
             .collect();
+        if distinct {
+            dedup_rows(&mut rows);
+        }
+        if let Some(n) = limit {
+            rows.truncate(n);
+        }
         Ok(Outcome::Select {
             columns: output_names,
             rows,
         })
     }
+}
+
+/// Multi-key stable ordering comparator for `ORDER BY` `(column, ascending)` keys.
+fn sort_key(a: &[Value], b: &[Value], order_by: &[(usize, bool)]) -> std::cmp::Ordering {
+    for &(col, asc) in order_by {
+        let ord = eval::order_cmp(&a[col], &b[col]);
+        let ord = if asc { ord } else { ord.reverse() };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Group `rows` by `group_by` columns and evaluate `items` (group columns and
+/// aggregates) for each group. With no `group_by`, produces one row over all
+/// input (or a single zero/NULL row when there are no input rows).
+fn compute_aggregate(
+    rows: &[Vec<Value>],
+    group_by: &[usize],
+    items: &[OutputItem],
+) -> Vec<Vec<Value>> {
+    // group key (encoded group-column values) -> (group values, accumulators)
+    let mut groups: HashMap<Vec<u8>, (Vec<Value>, Vec<AggAccum>)> = HashMap::new();
+    // With no GROUP BY there is always exactly one (possibly empty) group.
+    if group_by.is_empty() {
+        groups.insert(
+            Vec::new(),
+            (Vec::new(), items.iter().map(|_| AggAccum::new()).collect()),
+        );
+    }
+    for row in rows {
+        let group_values: Vec<Value> = group_by.iter().map(|&c| row[c].clone()).collect();
+        let key = encode_row(&group_values);
+        let entry = groups.entry(key).or_insert_with(|| {
+            (
+                group_values.clone(),
+                items.iter().map(|_| AggAccum::new()).collect(),
+            )
+        });
+        for (i, item) in items.iter().enumerate() {
+            if let OutputItem::Agg(spec) = item {
+                entry.1[i].update(spec, row);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(groups.len());
+    for (_key, (group_values, accums)) in groups {
+        let row = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| match item {
+                OutputItem::Column(idx) => {
+                    let pos = group_by.iter().position(|c| c == idx).unwrap();
+                    group_values[pos].clone()
+                }
+                OutputItem::Agg(spec) => accums[i].finish(spec),
+            })
+            .collect();
+        out.push(row);
+    }
+    out
+}
+
+/// Remove duplicate rows in place, preserving first-seen order.
+fn dedup_rows(rows: &mut Vec<Vec<Value>>) {
+    let mut seen = HashSet::new();
+    rows.retain(|r| seen.insert(encode_row(r)));
 }
 
 /// Map a B+tree duplicate-key error to the engine's unique-constraint error.
@@ -1169,5 +1323,144 @@ mod tests {
         let mut db = t.open();
         let out = db.execute("SELECT v FROM u WHERE id = 20").unwrap();
         assert_eq!(rows_of(&out[0]), &vec![vec![Value::Text("y".into())]]);
+    }
+
+    /// A small users/cities/orders schema shared by the join tests.
+    fn join_fixture() -> (TempDb, Database) {
+        let t = TempDb::new();
+        let mut db = t.open();
+        db.execute("CREATE TABLE users (id INT, name TEXT, city_id INT)")
+            .unwrap();
+        db.execute("CREATE TABLE cities (cid INT, cname TEXT)")
+            .unwrap();
+        db.execute("CREATE TABLE orders (oid INT, uid INT, amount INT)")
+            .unwrap();
+        db.execute("INSERT INTO users VALUES (1,'alice',10),(2,'bob',20),(3,'carol',10),(4,'dave',99)")
+            .unwrap();
+        db.execute("INSERT INTO cities VALUES (10,'NYC'),(20,'LA'),(30,'SF')")
+            .unwrap();
+        db.execute("INSERT INTO orders VALUES (100,1,50),(101,1,20),(102,2,30),(103,3,70)")
+            .unwrap();
+        (t, db)
+    }
+
+    #[test]
+    fn three_way_inner_join() {
+        let (_t, mut db) = join_fixture();
+        let out = db
+            .execute(
+                "SELECT u.name, c.cname, o.amount FROM users u \
+                 JOIN cities c ON u.city_id = c.cid \
+                 JOIN orders o ON o.uid = u.id ORDER BY o.amount",
+            )
+            .unwrap();
+        assert_eq!(
+            rows_of(&out[0]),
+            &vec![
+                vec![Value::Text("alice".into()), Value::Text("NYC".into()), Value::Int(20)],
+                vec![Value::Text("bob".into()), Value::Text("LA".into()), Value::Int(30)],
+                vec![Value::Text("alice".into()), Value::Text("NYC".into()), Value::Int(50)],
+                vec![Value::Text("carol".into()), Value::Text("NYC".into()), Value::Int(70)],
+            ]
+        );
+    }
+
+    #[test]
+    fn left_join_null_pads_unmatched() {
+        let (_t, mut db) = join_fixture();
+        // dave's city_id (99) has no matching city → NULL city name.
+        let out = db
+            .execute("SELECT u.name, c.cname FROM users u LEFT JOIN cities c ON u.city_id = c.cid ORDER BY u.id")
+            .unwrap();
+        let rows = rows_of(&out[0]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3], vec![Value::Text("dave".into()), Value::Null]);
+    }
+
+    #[test]
+    fn right_join_null_pads_unmatched() {
+        let (_t, mut db) = join_fixture();
+        // SF (cid 30) has no users → NULL user name.
+        let out = db
+            .execute("SELECT u.name, c.cname FROM users u RIGHT JOIN cities c ON u.city_id = c.cid ORDER BY c.cid")
+            .unwrap();
+        let rows = rows_of(&out[0]);
+        assert_eq!(rows.last().unwrap(), &vec![Value::Null, Value::Text("SF".into())]);
+    }
+
+    #[test]
+    fn full_outer_join_keeps_both_unmatched_sides() {
+        let (_t, mut db) = join_fixture();
+        let out = db
+            .execute("SELECT u.name, c.cname FROM users u FULL OUTER JOIN cities c ON u.city_id = c.cid")
+            .unwrap();
+        let rows = rows_of(&out[0]);
+        // 3 matched (alice, bob, carol) + dave (no city) + SF (no user) = 5.
+        assert_eq!(rows.len(), 5);
+        assert!(rows.contains(&vec![Value::Text("dave".into()), Value::Null]));
+        assert!(rows.contains(&vec![Value::Null, Value::Text("SF".into())]));
+    }
+
+    #[test]
+    fn aggregate_over_join_groups_combined_rows() {
+        let (_t, mut db) = join_fixture();
+        // Total order amount per city. NYC: alice(50+20)+carol(70)=140; LA: bob(30).
+        let out = db
+            .execute(
+                "SELECT c.cname, COUNT(*), SUM(o.amount) FROM cities c \
+                 JOIN users u ON u.city_id = c.cid \
+                 JOIN orders o ON o.uid = u.id GROUP BY c.cname",
+            )
+            .unwrap();
+        let mut rows: Vec<_> = rows_of(&out[0]).clone();
+        rows.sort_by(|a, b| match (&a[0], &b[0]) {
+            (Value::Text(x), Value::Text(y)) => x.cmp(y),
+            _ => std::cmp::Ordering::Equal,
+        });
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Text("LA".into()), Value::Int(1), Value::Int(30)],
+                vec![Value::Text("NYC".into()), Value::Int(3), Value::Int(140)],
+            ]
+        );
+    }
+
+    #[test]
+    fn distinct_single_table() {
+        let (_t, mut db) = join_fixture();
+        let out = db
+            .execute("SELECT DISTINCT city_id FROM users ORDER BY city_id")
+            .unwrap();
+        assert_eq!(
+            rows_of(&out[0]),
+            &vec![vec![Value::Int(10)], vec![Value::Int(20)], vec![Value::Int(99)]]
+        );
+    }
+
+    #[test]
+    fn distinct_over_join() {
+        let (_t, mut db) = join_fixture();
+        // alice and carol are both in NYC → NYC must appear once.
+        let out = db
+            .execute("SELECT DISTINCT c.cname FROM users u JOIN cities c ON u.city_id = c.cid")
+            .unwrap();
+        assert_eq!(rows_of(&out[0]).len(), 2);
+    }
+
+    #[test]
+    fn self_join_via_aliases() {
+        let (_t, mut db) = join_fixture();
+        // Pairs of distinct users sharing a city (alice & carol, both city 10).
+        let out = db
+            .execute(
+                "SELECT a.name, b.name FROM users a JOIN users b ON a.city_id = b.city_id \
+                 WHERE a.id < b.id",
+            )
+            .unwrap();
+        assert_eq!(
+            rows_of(&out[0]),
+            &vec![vec![Value::Text("alice".into()), Value::Text("carol".into())]]
+        );
     }
 }

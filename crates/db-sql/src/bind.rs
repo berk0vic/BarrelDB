@@ -7,13 +7,15 @@
 //! `AND`/`OR` operators over column references and literals.
 
 use crate::catalog::{Catalog, Column, TableSchema};
-use crate::plan::{AggFunc, AggSpec, BinOp, Expr, OutputItem, Plan};
+use crate::plan::{
+    AggFunc, AggSpec, BinOp, Expr, JoinKind, JoinSource, JoinStep, JoinTable, OutputItem, Plan,
+};
 use crate::value::{DataType, Value};
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, BinaryOperator, DataType as SqlDataType, Expr as SqlExpr,
-    FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr,
-    JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr, Statement,
-    TableFactor, TableWithJoins, UnaryOperator, Value as SqlValue,
+    Assignment, AssignmentTarget, BinaryOperator, DataType as SqlDataType, Distinct,
+    Expr as SqlExpr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, JoinConstraint, JoinOperator, ObjectName, Query, Select, SelectItem, SetExpr,
+    Statement, TableFactor, TableWithJoins, UnaryOperator, Value as SqlValue,
 };
 
 /// Errors produced while binding (or parsing) SQL.
@@ -56,6 +58,14 @@ pub fn bind(stmt: &Statement, catalog: &Catalog) -> BindResult<Plan> {
             ..
         } => bind_update(table, assignments, selection, from, catalog),
         Statement::Query(q) => bind_select(q, catalog),
+        Statement::ShowTables { .. } => Ok(Plan::ShowTables),
+        Statement::ShowColumns { table_name, .. } => Ok(Plan::ShowColumns {
+            table: name_of(table_name),
+        }),
+        // `DESCRIBE table` / `DESC table` parse as an `ExplainTable`.
+        Statement::ExplainTable { table_name, .. } => Ok(Plan::ShowColumns {
+            table: name_of(table_name),
+        }),
         Statement::StartTransaction { .. } => Ok(Plan::Begin),
         Statement::Commit { .. } => Ok(Plan::Commit),
         Statement::Rollback { .. } => Ok(Plan::Rollback),
@@ -274,64 +284,88 @@ fn bind_update(
     })
 }
 
-fn relation_name(twj: &TableWithJoins) -> BindResult<String> {
-    match &twj.relation {
-        TableFactor::Table { name, .. } => Ok(name_of(name)),
+/// A relation appearing in a `FROM` clause, resolved against the catalog.
+struct FromRel<'a> {
+    /// The name used to qualify columns (the alias if given, else the table name).
+    resolve_name: String,
+    /// The real catalog table name to scan.
+    catalog_name: String,
+    schema: &'a TableSchema,
+}
+
+/// Resolve a single `FROM`/join relation (optionally aliased) against the catalog.
+fn lookup_relation<'a>(tf: &TableFactor, catalog: &'a Catalog) -> BindResult<FromRel<'a>> {
+    match tf {
+        TableFactor::Table { name, alias, .. } => {
+            let catalog_name = name_of(name);
+            let schema = catalog
+                .get(&catalog_name)
+                .ok_or_else(|| SqlError::UnknownTable(catalog_name.clone()))?;
+            let resolve_name = alias
+                .as_ref()
+                .map(|a| a.name.value.clone())
+                .unwrap_or_else(|| catalog_name.clone());
+            Ok(FromRel {
+                resolve_name,
+                catalog_name,
+                schema,
+            })
+        }
         other => Err(SqlError::Unsupported(format!("unsupported table: {other}"))),
     }
 }
 
-/// Detect a two-table inner join and return `(left, right, ON-predicate)`.
-/// Supports `FROM a JOIN b ON ...`, `FROM a CROSS JOIN b`, and `FROM a, b`.
-fn join_shape(select: &Select) -> BindResult<Option<(String, String, Option<SqlExpr>)>> {
-    match select.from.len() {
-        1 => {
-            let twj = &select.from[0];
-            match twj.joins.len() {
-                0 => Ok(None),
-                1 => {
-                    let j = &twj.joins[0];
-                    let on = match &j.join_operator {
-                        JoinOperator::Inner(JoinConstraint::On(e)) => Some(e.clone()),
-                        JoinOperator::Inner(JoinConstraint::None) | JoinOperator::CrossJoin => None,
-                        _ => {
-                            return Err(SqlError::Unsupported(
-                                "only INNER JOIN ... ON (or CROSS JOIN) is supported".into(),
-                            ))
-                        }
-                    };
-                    let left = relation_name(twj)?;
-                    let right = match &j.relation {
-                        TableFactor::Table { name, .. } => name_of(name),
-                        other => {
-                            return Err(SqlError::Unsupported(format!(
-                                "unsupported joined table: {other}"
-                            )))
-                        }
-                    };
-                    Ok(Some((left, right, on)))
-                }
-                _ => Err(SqlError::Unsupported(
-                    "only two-table joins are supported".into(),
-                )),
-            }
+/// Map a parsed join operator to our [`JoinKind`] plus its (still-unbound) `ON`.
+fn join_operator(op: &JoinOperator) -> BindResult<(JoinKind, Option<SqlExpr>)> {
+    fn on_of(c: &JoinConstraint) -> BindResult<Option<SqlExpr>> {
+        match c {
+            JoinConstraint::On(e) => Ok(Some(e.clone())),
+            JoinConstraint::None => Ok(None),
+            other => Err(SqlError::Unsupported(format!(
+                "unsupported join constraint: {other:?}"
+            ))),
         }
-        2 => {
-            if !select.from[0].joins.is_empty() || !select.from[1].joins.is_empty() {
-                return Err(SqlError::Unsupported(
-                    "only two-table joins are supported".into(),
-                ));
-            }
-            Ok(Some((
-                relation_name(&select.from[0])?,
-                relation_name(&select.from[1])?,
-                None,
+    }
+    Ok(match op {
+        JoinOperator::Inner(c) => (JoinKind::Inner, on_of(c)?),
+        JoinOperator::LeftOuter(c) => (JoinKind::Left, on_of(c)?),
+        JoinOperator::RightOuter(c) => (JoinKind::Right, on_of(c)?),
+        JoinOperator::FullOuter(c) => (JoinKind::Full, on_of(c)?),
+        JoinOperator::CrossJoin => (JoinKind::Inner, None),
+        other => {
+            return Err(SqlError::Unsupported(format!(
+                "unsupported join type: {other:?}"
             )))
         }
-        _ => Err(SqlError::Unsupported(
-            "only one- or two-table FROM is supported".into(),
-        )),
+    })
+}
+
+/// The flattened `FROM` clause: ordered relations plus the join step
+/// (kind + raw `ON`) attaching each relation after the first.
+type FromClause<'a> = (Vec<FromRel<'a>>, Vec<(JoinKind, Option<SqlExpr>)>);
+
+/// Flatten a `FROM` clause into an ordered list of relations and the join step
+/// (kind + raw `ON`) attaching each relation after the first. Comma-separated
+/// tables become cross joins; explicit `JOIN`s carry their operator.
+fn collect_from<'a>(select: &Select, catalog: &'a Catalog) -> BindResult<FromClause<'a>> {
+    if select.from.is_empty() {
+        return Err(SqlError::Unsupported(
+            "SELECT without FROM is not supported".into(),
+        ));
     }
+    let mut rels = Vec::new();
+    let mut steps = Vec::new();
+    for (i, twj) in select.from.iter().enumerate() {
+        if i > 0 {
+            steps.push((JoinKind::Inner, None)); // comma join == cross join
+        }
+        rels.push(lookup_relation(&twj.relation, catalog)?);
+        for j in &twj.joins {
+            steps.push(join_operator(&j.join_operator)?);
+            rels.push(lookup_relation(&j.relation, catalog)?);
+        }
+    }
+    Ok((rels, steps))
 }
 
 /// Resolves columns across the joined tables, into the combined (left ++ right)
@@ -362,91 +396,125 @@ fn join_resolver<'a>(
     }
 }
 
-fn bind_join(
+/// Bind the `SELECT`-list projection (`*` or column references) against a
+/// resolver, producing output column indices and header names.
+fn bind_projection(
     select: &Select,
-    left: String,
-    right: String,
-    on: Option<SqlExpr>,
-    catalog: &Catalog,
-) -> BindResult<Plan> {
-    if is_aggregate_query(select) {
-        return Err(SqlError::Unsupported(
-            "aggregates over joins are not supported yet".into(),
-        ));
-    }
-    let lschema = catalog
-        .get(&left)
-        .ok_or_else(|| SqlError::UnknownTable(left.clone()))?;
-    let rschema = catalog
-        .get(&right)
-        .ok_or_else(|| SqlError::UnknownTable(right.clone()))?;
-    let nl = lschema.columns.len();
-    let rels: Vec<(String, &[Column])> = vec![
-        (left.clone(), lschema.columns.as_slice()),
-        (right.clone(), rschema.columns.as_slice()),
-    ];
-    let resolve = join_resolver(&rels);
-
+    resolve: &Resolver,
+    combined_names: &[String],
+) -> BindResult<(Vec<usize>, Vec<String>)> {
     let mut projection = Vec::new();
     let mut output_names = Vec::new();
     for item in &select.projection {
         match item {
             SelectItem::Wildcard(_) => {
-                for (i, c) in lschema.columns.iter().enumerate() {
+                for (i, name) in combined_names.iter().enumerate() {
                     projection.push(i);
-                    output_names.push(c.name.clone());
-                }
-                for (i, c) in rschema.columns.iter().enumerate() {
-                    projection.push(nl + i);
-                    output_names.push(c.name.clone());
+                    output_names.push(name.clone());
                 }
             }
             SelectItem::UnnamedExpr(e) => {
-                projection.push(resolve_ref(e, &resolve)?);
+                projection.push(resolve_ref(e, resolve)?);
                 output_names.push(column_label(e));
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                projection.push(resolve_ref(expr, &resolve)?);
+                projection.push(resolve_ref(expr, resolve)?);
                 output_names.push(alias.value.clone());
             }
             other => {
                 return Err(SqlError::Unsupported(format!(
-                    "only column references or * are supported in a join SELECT list: {other}"
+                    "only column references or * are supported in SELECT list: {other}"
                 )))
             }
         }
     }
+    Ok((projection, output_names))
+}
 
-    // filter = ON AND WHERE (whichever are present)
-    let mut conds = Vec::new();
-    if let Some(e) = &on {
-        conds.push(bind_expr(e, &resolve)?);
+/// Bind a query's `ORDER BY` keys to `(column_index, ascending)` pairs.
+fn bind_order_by(q: &Query, resolve: &Resolver) -> BindResult<Vec<(usize, bool)>> {
+    let mut order_by = Vec::new();
+    if let Some(ob) = &q.order_by {
+        for oe in &ob.exprs {
+            let col = resolve_ref(&oe.expr, resolve)?;
+            order_by.push((col, oe.asc.unwrap_or(true)));
+        }
     }
-    if let Some(e) = &select.selection {
-        conds.push(bind_expr(e, &resolve)?);
-    }
-    let filter = match conds.len() {
-        0 => None,
-        1 => Some(conds.pop().unwrap()),
-        _ => {
-            let right_c = conds.pop().unwrap();
-            let left_c = conds.pop().unwrap();
-            Some(Expr::Binary {
-                op: BinOp::And,
-                left: Box::new(left_c),
-                right: Box::new(right_c),
-            })
+    Ok(order_by)
+}
+
+/// Bind a query's `LIMIT` to a row count.
+fn bind_limit(q: &Query) -> BindResult<Option<usize>> {
+    Ok(match &q.limit {
+        Some(SqlExpr::Value(SqlValue::Number(n, _))) => Some(
+            n.parse::<usize>()
+                .map_err(|_| SqlError::TypeError(format!("invalid LIMIT '{n}'")))?,
+        ),
+        Some(other) => {
+            return Err(SqlError::Unsupported(format!(
+                "LIMIT must be a non-negative integer: {other}"
+            )))
+        }
+        None => None,
+    })
+}
+
+/// Bind the `GROUP BY` columns and the aggregate/grouping output items of an
+/// aggregate query against `resolve`. `combined_names` provides default headers.
+fn bind_agg_items(
+    select: &Select,
+    resolve: &Resolver,
+    combined_names: &[String],
+) -> BindResult<(Vec<usize>, Vec<OutputItem>, Vec<String>)> {
+    let group_by: Vec<usize> = match &select.group_by {
+        GroupByExpr::Expressions(exprs, _) => exprs
+            .iter()
+            .map(|e| resolve_ref(e, resolve))
+            .collect::<BindResult<_>>()?,
+        other => {
+            return Err(SqlError::Unsupported(format!(
+                "unsupported GROUP BY: {other}"
+            )))
         }
     };
 
-    Ok(Plan::Join {
-        left_table: left,
-        right_table: right,
-        left_cols: nl,
-        projection,
-        output_names,
-        filter,
-    })
+    let mut items = Vec::new();
+    let mut output_names = Vec::new();
+    for it in &select.projection {
+        let (expr, alias) = match it {
+            SelectItem::UnnamedExpr(e) => (e, None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
+            other => {
+                return Err(SqlError::Unsupported(format!(
+                    "unsupported aggregate select item: {other}"
+                )))
+            }
+        };
+        match expr {
+            SqlExpr::Function(f) => {
+                let (spec, default_name) = parse_aggregate(f, resolve, combined_names)?;
+                items.push(OutputItem::Agg(spec));
+                output_names.push(alias.unwrap_or(default_name));
+            }
+            SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_) => {
+                let idx = resolve_ref(expr, resolve)?;
+                if !group_by.contains(&idx) {
+                    return Err(SqlError::Unsupported(format!(
+                        "column '{}' must appear in GROUP BY or an aggregate",
+                        column_label(expr)
+                    )));
+                }
+                items.push(OutputItem::Column(idx));
+                output_names.push(alias.unwrap_or_else(|| column_label(expr)));
+            }
+            other => {
+                return Err(SqlError::Unsupported(format!(
+                    "unsupported aggregate select item: {other}"
+                )))
+            }
+        }
+    }
+    Ok((group_by, items, output_names))
 }
 
 /// Resolve a select-list column reference (qualified or not) to a combined index.
@@ -487,96 +555,106 @@ fn bind_select(q: &Query, catalog: &Catalog) -> BindResult<Plan> {
             ))
         }
     };
-    if select.distinct.is_some() {
-        return Err(SqlError::Unsupported("DISTINCT not supported yet".into()));
-    }
-
-    // Two-table inner join (explicit `JOIN ... ON`, or comma `FROM a, b`).
-    if let Some((left, right, on)) = join_shape(select)? {
-        return bind_join(select, left, right, on, catalog);
-    }
-
-    if select.from.len() != 1 {
-        return Err(SqlError::Unsupported(
-            "SELECT must read one table (or two with a join)".into(),
-        ));
-    }
-    let table = match &select.from[0].relation {
-        TableFactor::Table { name, .. } => name_of(name),
-        other => return Err(SqlError::Unsupported(format!("unsupported FROM: {other}"))),
+    let distinct = match &select.distinct {
+        None => false,
+        Some(Distinct::Distinct) => true,
+        Some(_) => return Err(SqlError::Unsupported("DISTINCT ON is not supported".into())),
     };
-    let schema = catalog
-        .get(&table)
-        .ok_or_else(|| SqlError::UnknownTable(table.clone()))?;
 
-    if is_aggregate_query(select) {
-        return bind_aggregate(select, table, schema);
+    // Flatten the FROM clause: one relation, or several joined together.
+    let (rels, raw_steps) = collect_from(select, catalog)?;
+    if rels.len() == 1 {
+        return bind_single(q, select, &rels[0], distinct);
     }
 
-    let mut projection = Vec::new();
-    let mut output_names = Vec::new();
-    for item in &select.projection {
-        match item {
-            SelectItem::Wildcard(_) => {
-                for (i, c) in schema.columns.iter().enumerate() {
-                    projection.push(i);
-                    output_names.push(c.name.clone());
-                }
-            }
-            SelectItem::UnnamedExpr(SqlExpr::Identifier(id)) => {
-                let idx = resolve_column(schema, &id.value)?;
-                projection.push(idx);
-                output_names.push(schema.columns[idx].name.clone());
-            }
-            SelectItem::ExprWithAlias {
-                expr: SqlExpr::Identifier(id),
-                alias,
-            } => {
-                let idx = resolve_column(schema, &id.value)?;
-                projection.push(idx);
-                output_names.push(alias.value.clone());
-            }
-            other => {
-                return Err(SqlError::Unsupported(format!(
-                    "only column references or * are supported in SELECT list: {other}"
-                )))
-            }
-        }
+    // ---- Multi-way join path ----
+    let rels_cols: Vec<(String, &[Column])> = rels
+        .iter()
+        .map(|r| (r.resolve_name.clone(), r.schema.columns.as_slice()))
+        .collect();
+    let resolve = join_resolver(&rels_cols);
+    let combined_names: Vec<String> = rels
+        .iter()
+        .flat_map(|r| r.schema.columns.iter().map(|c| c.name.clone()))
+        .collect();
+
+    // Bind each join step's ON predicate against the combined row.
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    for (kind, on) in &raw_steps {
+        let on = match on {
+            Some(e) => Some(bind_expr(e, &resolve)?),
+            None => None,
+        };
+        steps.push(JoinStep { kind: *kind, on });
     }
+    let tables: Vec<JoinTable> = rels
+        .iter()
+        .map(|r| JoinTable {
+            name: r.catalog_name.clone(),
+            width: r.schema.columns.len(),
+        })
+        .collect();
+    let source = JoinSource { tables, steps };
 
     let filter = match &select.selection {
-        Some(e) => Some(bind_expr(e, &single_resolver(schema, &table))?),
+        Some(e) => Some(bind_expr(e, &resolve)?),
         None => None,
     };
 
-    let mut order_by = Vec::new();
-    if let Some(ob) = &q.order_by {
-        for oe in &ob.exprs {
-            let col = match &oe.expr {
-                SqlExpr::Identifier(id) => resolve_column(schema, &id.value)?,
-                other => {
-                    return Err(SqlError::Unsupported(format!(
-                        "ORDER BY must reference a column: {other}"
-                    )))
-                }
-            };
-            order_by.push((col, oe.asc.unwrap_or(true)));
-        }
+    if is_aggregate_query(select) {
+        let (group_by, items, output_names) = bind_agg_items(select, &resolve, &combined_names)?;
+        return Ok(Plan::JoinAggregate {
+            source,
+            group_by,
+            items,
+            output_names,
+            filter,
+            distinct,
+        });
     }
 
-    let limit = match &q.limit {
-        Some(SqlExpr::Value(SqlValue::Number(n, _))) => Some(
-            n.parse::<usize>()
-                .map_err(|_| SqlError::TypeError(format!("invalid LIMIT '{n}'")))?,
-        ),
-        Some(other) => {
-            return Err(SqlError::Unsupported(format!(
-                "LIMIT must be a non-negative integer: {other}"
-            )))
-        }
+    let (projection, output_names) = bind_projection(select, &resolve, &combined_names)?;
+    let order_by = bind_order_by(q, &resolve)?;
+    let limit = bind_limit(q)?;
+    Ok(Plan::Join {
+        source,
+        projection,
+        output_names,
+        filter,
+        order_by,
+        limit,
+        distinct,
+    })
+}
+
+/// Bind a single-table `SELECT` (projection or aggregate), preserving the
+/// index-friendly single-table plans.
+fn bind_single(q: &Query, select: &Select, rel: &FromRel, distinct: bool) -> BindResult<Plan> {
+    let table = rel.catalog_name.clone();
+    let schema = rel.schema;
+    let combined_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+    let resolve = single_resolver(schema, &rel.resolve_name);
+
+    let filter = match &select.selection {
+        Some(e) => Some(bind_expr(e, &resolve)?),
         None => None,
     };
 
+    if is_aggregate_query(select) {
+        let (group_by, items, output_names) = bind_agg_items(select, &resolve, &combined_names)?;
+        return Ok(Plan::Aggregate {
+            table,
+            group_by,
+            items,
+            output_names,
+            filter,
+            distinct,
+        });
+    }
+
+    let (projection, output_names) = bind_projection(select, &resolve, &combined_names)?;
+    let order_by = bind_order_by(q, &resolve)?;
+    let limit = bind_limit(q)?;
     Ok(Plan::Select {
         table,
         projection,
@@ -584,6 +662,7 @@ fn bind_select(q: &Query, catalog: &Catalog) -> BindResult<Plan> {
         filter,
         order_by,
         limit,
+        distinct,
     })
 }
 
@@ -604,77 +683,13 @@ fn is_aggregate_query(select: &Select) -> bool {
     has_group || has_func
 }
 
-fn bind_aggregate(select: &Select, table: String, schema: &TableSchema) -> BindResult<Plan> {
-    let group_by: Vec<usize> = match &select.group_by {
-        GroupByExpr::Expressions(exprs, _) => exprs
-            .iter()
-            .map(|e| match e {
-                SqlExpr::Identifier(id) => resolve_column(schema, &id.value),
-                other => Err(SqlError::Unsupported(format!(
-                    "GROUP BY must be a column: {other}"
-                ))),
-            })
-            .collect::<BindResult<_>>()?,
-        other => {
-            return Err(SqlError::Unsupported(format!(
-                "unsupported GROUP BY: {other}"
-            )))
-        }
-    };
-
-    let filter = match &select.selection {
-        Some(e) => Some(bind_expr(e, &single_resolver(schema, &table))?),
-        None => None,
-    };
-
-    let mut items = Vec::new();
-    let mut output_names = Vec::new();
-    for it in &select.projection {
-        let (expr, alias) = match it {
-            SelectItem::UnnamedExpr(e) => (e, None),
-            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.clone())),
-            other => {
-                return Err(SqlError::Unsupported(format!(
-                    "unsupported aggregate select item: {other}"
-                )))
-            }
-        };
-        match expr {
-            SqlExpr::Function(f) => {
-                let (spec, default_name) = parse_aggregate(f, schema)?;
-                items.push(OutputItem::Agg(spec));
-                output_names.push(alias.unwrap_or(default_name));
-            }
-            SqlExpr::Identifier(id) => {
-                let idx = resolve_column(schema, &id.value)?;
-                if !group_by.contains(&idx) {
-                    return Err(SqlError::Unsupported(format!(
-                        "column '{}' must appear in GROUP BY or an aggregate",
-                        id.value
-                    )));
-                }
-                items.push(OutputItem::Column(idx));
-                output_names.push(alias.unwrap_or_else(|| id.value.clone()));
-            }
-            other => {
-                return Err(SqlError::Unsupported(format!(
-                    "unsupported aggregate select item: {other}"
-                )))
-            }
-        }
-    }
-
-    Ok(Plan::Aggregate {
-        table,
-        group_by,
-        items,
-        output_names,
-        filter,
-    })
-}
-
-/// Parse an aggregate function call into an [`AggSpec`] and a default output name.
-fn parse_aggregate(f: &Function, schema: &TableSchema) -> BindResult<(AggSpec, String)> {
+/// Parse an aggregate function call into an [`AggSpec`] and a default output
+/// name, resolving its column argument against `resolve`.
+fn parse_aggregate(
+    f: &Function,
+    resolve: &Resolver,
+    combined_names: &[String],
+) -> BindResult<(AggSpec, String)> {
     let fname = name_of(&f.name).to_uppercase();
     let func = match fname.as_str() {
         "COUNT" => AggFunc::Count,
@@ -699,9 +714,9 @@ fn parse_aggregate(f: &Function, schema: &TableSchema) -> BindResult<(AggSpec, S
     }
     let column = match &args[0] {
         FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => None,
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr::Identifier(id))) => {
-            Some(resolve_column(schema, &id.value)?)
-        }
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(
+            e @ (SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_)),
+        )) => Some(resolve_ref(e, resolve)?),
         other => {
             return Err(SqlError::Unsupported(format!(
                 "aggregate argument must be a column or *: {other}"
@@ -714,7 +729,7 @@ fn parse_aggregate(f: &Function, schema: &TableSchema) -> BindResult<(AggSpec, S
         ));
     }
     let arg_name = match column {
-        Some(i) => schema.columns[i].name.clone(),
+        Some(i) => combined_names[i].clone(),
         None => "*".to_string(),
     };
     Ok((AggSpec { func, column }, format!("{fname}({arg_name})")))
