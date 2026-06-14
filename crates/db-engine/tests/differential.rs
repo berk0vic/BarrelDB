@@ -157,6 +157,38 @@ fn negative_numbers_and_boundaries() {
 }
 
 #[test]
+fn order_by_and_limit_match_oracle() {
+    // ORDER BY results are compared *in order* (not sorted), so this validates
+    // BarrelDB's sort against SQLite's. Sort keys are distinct to avoid tie
+    // ambiguity between the two engines.
+    let paths = TempPaths::new();
+    let mut bdb = Database::open(&paths.db, &paths.log).unwrap();
+    let sconn = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE people (id INT, name TEXT, age INT)",
+        "INSERT INTO people VALUES (1,'ada',36),(2,'bob',20),(3,'cara',51),(4,'dan',44),(5,'eve',28)",
+    ] {
+        bdb.execute(sql).unwrap();
+        sconn.execute(sql, []).unwrap();
+    }
+    for q in [
+        "SELECT name, age FROM people ORDER BY age",
+        "SELECT name FROM people ORDER BY age DESC",
+        "SELECT name, age FROM people ORDER BY age LIMIT 3",
+        "SELECT id FROM people ORDER BY id DESC LIMIT 2",
+        "SELECT name FROM people WHERE age > 25 ORDER BY age",
+        "SELECT id FROM people ORDER BY id LIMIT 0",
+    ] {
+        // No sorting here — order matters.
+        assert_eq!(
+            barrel_rows(&mut bdb, q),
+            sqlite_rows(&sconn, q),
+            "ORDER BY mismatch for: {q}"
+        );
+    }
+}
+
+#[test]
 fn delete_and_update_match_oracle() {
     let paths = TempPaths::new();
     let mut bdb = Database::open(&paths.db, &paths.log).unwrap();

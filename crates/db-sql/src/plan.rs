@@ -52,7 +52,7 @@ pub enum Plan {
         table: String,
         rows: Vec<Vec<Value>>,
     },
-    /// `SELECT projection FROM table [WHERE filter]`.
+    /// `SELECT projection FROM table [WHERE filter] [ORDER BY ...] [LIMIT n]`.
     Select {
         table: String,
         /// Indices of the columns to output.
@@ -61,6 +61,11 @@ pub enum Plan {
         output_names: Vec<String>,
         /// Optional `WHERE` predicate.
         filter: Option<Expr>,
+        /// `ORDER BY` keys as `(table_column_index, ascending)`, most significant
+        /// first. Empty means unordered.
+        order_by: Vec<(usize, bool)>,
+        /// Optional `LIMIT` (max rows to return).
+        limit: Option<usize>,
     },
     /// `DELETE FROM table [WHERE filter]`.
     Delete { table: String, filter: Option<Expr> },

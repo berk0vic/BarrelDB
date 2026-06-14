@@ -43,6 +43,28 @@ fn cmp_bool(l: &Value, r: &Value, pred: impl Fn(Ordering) -> bool) -> Value {
     }
 }
 
+/// Total ordering over values for `ORDER BY`. `NULL` sorts first; otherwise by
+/// a per-type rank, then by value within a type. Matches SQLite's NULLs-first
+/// default for ascending order.
+pub fn order_cmp(a: &Value, b: &Value) -> Ordering {
+    fn rank(v: &Value) -> u8 {
+        match v {
+            Value::Null => 0,
+            Value::Bool(_) => 1,
+            Value::Int(_) => 2,
+            Value::Text(_) => 3,
+            Value::Blob(_) => 4,
+        }
+    }
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
 fn compare(l: &Value, r: &Value) -> Option<Ordering> {
     match (l, r) {
         (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),

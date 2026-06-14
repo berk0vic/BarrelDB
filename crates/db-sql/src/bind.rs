@@ -270,14 +270,9 @@ fn bind_update(
 }
 
 fn bind_select(q: &Query, catalog: &Catalog) -> BindResult<Plan> {
-    if q.order_by.is_some()
-        || q.limit.is_some()
-        || q.offset.is_some()
-        || q.with.is_some()
-        || q.fetch.is_some()
-    {
+    if q.offset.is_some() || q.with.is_some() || q.fetch.is_some() {
         return Err(SqlError::Unsupported(
-            "ORDER BY / LIMIT / OFFSET / WITH / FETCH not supported yet".into(),
+            "OFFSET / WITH / FETCH not supported yet".into(),
         ));
     }
     let select = match q.body.as_ref() {
@@ -340,11 +335,41 @@ fn bind_select(q: &Query, catalog: &Catalog) -> BindResult<Plan> {
         None => None,
     };
 
+    let mut order_by = Vec::new();
+    if let Some(ob) = &q.order_by {
+        for oe in &ob.exprs {
+            let col = match &oe.expr {
+                SqlExpr::Identifier(id) => resolve_column(schema, &id.value)?,
+                other => {
+                    return Err(SqlError::Unsupported(format!(
+                        "ORDER BY must reference a column: {other}"
+                    )))
+                }
+            };
+            order_by.push((col, oe.asc.unwrap_or(true)));
+        }
+    }
+
+    let limit = match &q.limit {
+        Some(SqlExpr::Value(SqlValue::Number(n, _))) => Some(
+            n.parse::<usize>()
+                .map_err(|_| SqlError::TypeError(format!("invalid LIMIT '{n}'")))?,
+        ),
+        Some(other) => {
+            return Err(SqlError::Unsupported(format!(
+                "LIMIT must be a non-negative integer: {other}"
+            )))
+        }
+        None => None,
+    };
+
     Ok(Plan::Select {
         table,
         projection,
         output_names,
         filter,
+        order_by,
+        limit,
     })
 }
 
@@ -536,6 +561,7 @@ mod tests {
                 projection,
                 output_names,
                 filter,
+                ..
             } => {
                 assert_eq!(table, "users");
                 assert_eq!(projection, &[1, 0]);

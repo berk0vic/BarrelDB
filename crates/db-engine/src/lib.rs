@@ -306,7 +306,9 @@ impl Database {
                 projection,
                 output_names,
                 filter,
-            } => self.run_select(table, projection, output_names, filter),
+                order_by,
+                limit,
+            } => self.run_select(table, projection, output_names, filter, order_by, limit),
 
             Plan::Begin | Plan::Commit | Plan::Rollback => {
                 unreachable!("transaction-control plans are handled in execute()")
@@ -487,12 +489,15 @@ impl Database {
         Ok(Outcome::Update { count })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_select(
         &mut self,
         table: String,
         projection: Vec<usize>,
         output_names: Vec<String>,
         filter: Option<Expr>,
+        order_by: Vec<(usize, bool)>,
+        limit: Option<usize>,
     ) -> Result<Outcome, EngineError> {
         let (types, first, indexes) = {
             let schema = self
@@ -505,44 +510,59 @@ impl Database {
                 schema.indexes.clone(),
             )
         };
-        let project =
-            |row: &[Value]| -> Vec<Value> { projection.iter().map(|&i| row[i].clone()).collect() };
 
-        // Index access path: a `col = <int>` predicate on an indexed column lets
-        // us fetch at most one record instead of scanning the whole heap.
+        // Collect the full (pre-projection) rows that match the filter, using the
+        // index point-lookup path when possible, else a sequential scan.
+        let mut matched: Vec<Vec<Value>> = Vec::new();
+        let mut used_index = false;
         if let Some(f) = &filter {
             if let Some((col, key)) = index_equality(f) {
                 if let Some(ix) = indexes.iter().find(|ix| ix.column == col) {
-                    let mut rows = Vec::new();
+                    used_index = true;
                     if let Some(packed) = btree::get(&mut self.store, ix.root_page, key)? {
                         if let Some(bytes) = heap::get(&mut self.store, unpack_rid(packed))? {
                             let row = decode_row(&bytes, &types)?;
                             if eval::eval(f, &row).is_truthy() {
-                                rows.push(project(&row));
+                                matched.push(row);
                             }
                         }
                     }
-                    return Ok(Outcome::Select {
-                        columns: output_names,
-                        rows,
-                    });
+                }
+            }
+        }
+        if !used_index {
+            for (_rid, bytes) in heap::scan(&mut self.store, first)? {
+                let row = decode_row(&bytes, &types)?;
+                if filter
+                    .as_ref()
+                    .is_none_or(|e| eval::eval(e, &row).is_truthy())
+                {
+                    matched.push(row);
                 }
             }
         }
 
-        // Sequential scan fallback.
-        let records = heap::scan(&mut self.store, first)?;
-        let mut rows = Vec::new();
-        for (_rid, bytes) in records {
-            let row = decode_row(&bytes, &types)?;
-            let keep = match &filter {
-                Some(e) => eval::eval(e, &row).is_truthy(),
-                None => true,
-            };
-            if keep {
-                rows.push(project(&row));
-            }
+        // ORDER BY (stable, multi-key), then LIMIT.
+        if !order_by.is_empty() {
+            matched.sort_by(|a, b| {
+                for &(col, asc) in &order_by {
+                    let ord = eval::order_cmp(&a[col], &b[col]);
+                    let ord = if asc { ord } else { ord.reverse() };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
         }
+        if let Some(n) = limit {
+            matched.truncate(n);
+        }
+
+        let rows = matched
+            .iter()
+            .map(|row| projection.iter().map(|&i| row[i].clone()).collect())
+            .collect();
         Ok(Outcome::Select {
             columns: output_names,
             rows,
